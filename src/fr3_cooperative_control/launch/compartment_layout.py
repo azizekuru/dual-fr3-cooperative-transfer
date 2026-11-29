@@ -175,6 +175,18 @@ def physical_description(description, cfg, directory, contact_topic):
         raise ValueError('Converted shelf sensor geometry does not match the rack')
     for name in names:
         ET.SubElement(contact, 'collision').text = name
+    # Table sensor: every tabletop collision after lumping (the tabletop and a pedestal).
+    table = converted.find("./model/link[@name='table_link']")
+    table_names = [c.get('name') for c in table.findall('collision')
+                   if 'table_top_collision' in c.get('name', '')] if table is not None else []
+    for gazebo in physical.findall('gazebo'):
+        if gazebo.get('reference') != 'table_link':
+            continue
+        for sensor_contact in gazebo.findall('sensor/contact'):
+            for old in list(sensor_contact.findall('collision')):
+                sensor_contact.remove(old)
+            for name in table_names:
+                ET.SubElement(sensor_contact, 'collision').text = name
     path.write_text(ET.tostring(physical, encoding='unicode'))
     return path
 

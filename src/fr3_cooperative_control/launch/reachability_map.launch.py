@@ -13,6 +13,8 @@ from launch_ros.actions import Node
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from fr3_moveit_params import moveit_setup  # noqa: E402  (shared helper next to this file)
 import compartment_layout as compartment  # noqa: E402  (eight-cell shelves)
+import pedestal  # noqa: E402  (hand-off pedestal)
+import workcell_layout  # noqa: E402  (cell layout variants)
 from ament_index_python.packages import get_package_share_directory  # noqa: E402
 
 
@@ -33,6 +35,16 @@ def generate_launch_description():
         DeclareLaunchArgument('source_col', default_value='1', choices=['1', '2']),
         DeclareLaunchArgument('static_pairs', default_value='true', choices=['true', 'false'],
                               description='SRDF cube-vs-rack exceptions (false: diagnosis)'),
+        DeclareLaunchArgument('layout', default_value='current', choices=['current', 'u_cell'],
+                              description='u_cell: shelves facing each other, table between, '
+                                          'arms side by side on stands (see workcell_layout.py)'),
+        *[DeclareLaunchArgument(k, default_value=str(v)) for k, v in
+          workcell_layout.U_CELL.items()],
+        DeclareLaunchArgument('pedestal_height', default_value='0.0',
+                              description='Hand-off pedestal height on the table (0 = none)'),
+        DeclareLaunchArgument('pedestal_size', default_value='0.06'),
+        DeclareLaunchArgument('pedestal_only', default_value='false', choices=['true', 'false'],
+                              description='Evaluate only the pedestal cell'),
         DeclareLaunchArgument('grasp_set', default_value='basic', choices=['basic', 'extended'],
                               description='basic: side/top grasps; extended: pitched and inner'),
         DeclareLaunchArgument('x_offsets', default_value='[-0.15, 0.0, 0.15]',
@@ -57,8 +69,18 @@ def generate_launch_description():
 def setup(context):
     moveit, _, parameters = moveit_setup(LaunchConfiguration('shelf2_y').perform(context))
     layout = {}
+    cell = None
+    if LaunchConfiguration('layout').perform(context) == 'u_cell':
+        cell = {k: float(LaunchConfiguration(k).perform(context)) for k in workcell_layout.U_CELL}
+        moveit.robot_description['robot_description'] = workcell_layout.apply_robot_and_table(
+            moveit.robot_description['robot_description'], cell)
+        moveit.robot_description_semantic['robot_description_semantic'] = workcell_layout.srdf(
+            moveit.robot_description_semantic['robot_description_semantic'], cell)
+        layout.update({'handoff_x': cell['handoff_x'], 'handoff_y': cell['handoff_y']})
     if LaunchConfiguration('world_layout').perform(context) == 'compartment':
         cfg = compartment.load_config(get_package_share_directory('fr3_cooperative_control'))
+        if cell is not None:
+            cfg = workcell_layout.shelf_config(cfg, cell)
         moveit.robot_description['robot_description'] = compartment.prototype_description(
             moveit.robot_description['robot_description'], cfg)
         srdf = compartment.prune_shelf_collision_exceptions(
@@ -73,7 +95,15 @@ def setup(context):
             if LaunchConfiguration('static_pairs').perform(context) == 'true':
                 srdf = compartment.allow_static_neighbour_pairs(srdf, occupied)
         moveit.robot_description_semantic['robot_description_semantic'] = srdf
-        layout = {'shelf_lift': float(cfg['lift'])}
+        layout['shelf_lift'] = float(cfg['lift'])
+
+    height = float(LaunchConfiguration('pedestal_height').perform(context))
+    size = float(LaunchConfiguration('pedestal_size').perform(context))
+    hx, hy = (cell['handoff_x'], cell['handoff_y']) if cell is not None else (0.0, 0.05)
+    moveit.robot_description['robot_description'] = pedestal.add_pedestal(
+        moveit.robot_description['robot_description'], hx, hy, height, size)
+    layout.update({'pedestal_height': height, 'pedestal_size': size,
+                   'pedestal_only': LaunchConfiguration('pedestal_only').perform(context) == 'true'})
 
     def floats(name):
         text = LaunchConfiguration(name).perform(context).strip().strip('[]')

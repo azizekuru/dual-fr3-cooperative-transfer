@@ -66,6 +66,8 @@ TaskConfig TaskConfig::fromParameters(const rclcpp::Node & node)
   node.get_parameter_or("rigid_grasp", c.rigid_grasp, c.rigid_grasp);
   node.get_parameter_or("verify", c.verify, c.verify);
   node.get_parameter_or("shelf_lift", c.shelf_lift, c.shelf_lift);
+  node.get_parameter_or("pedestal_height", c.pedestal_height, c.pedestal_height);
+  node.get_parameter_or("pedestal_size", c.pedestal_size, c.pedestal_size);
   node.get_parameter_or("free_velocity", c.free_velocity, c.free_velocity);
   node.get_parameter_or("free_acceleration", c.free_acceleration, c.free_acceleration);
   node.get_parameter_or("carry_velocity", c.carry_velocity, c.carry_velocity);
@@ -145,7 +147,12 @@ Cell WorldModel::tableCell(double x, double y) const
   return cell;
 }
 
-Cell WorldModel::handoffCell() const {return tableCell(task_.handoff_x, task_.handoff_y);}
+Cell WorldModel::handoffCell() const
+{
+  Cell cell = tableCell(task_.handoff_x, task_.handoff_y);
+  cell.surface += task_.pedestal_height;cell.center.z() += task_.pedestal_height;
+  return cell;
+}
 
 bool WorldModel::overTable(const Eigen::Vector3d & p, double margin) const
 {

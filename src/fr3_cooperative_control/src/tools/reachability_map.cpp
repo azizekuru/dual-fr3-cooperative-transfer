@@ -51,6 +51,7 @@ struct Cell
   double dx = 0, inset = 0;
   fc::Cell cell;
   double inward = 0;  // 0 for table cells
+  bool pedestal = false;  // hand-off pedestal: side grasps, lift then horizontal retreat
 };
 
 struct Result
@@ -58,7 +59,16 @@ struct Result
   int ik_ok = 0, seeds = 0;
   double best_margin = -1, best_manip = 0;
   double exit_d = 0, exit_margin = -1;
+  std::vector<std::vector<double>> joints;  // every valid holding posture (for transitions)
 };
+
+// Largest single-joint change between two postures (how much the arm must reconfigure).
+double jointChange(const std::vector<double> & a, const std::vector<double> & b)
+{
+  double out = 0;
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) {out = std::max(out, std::abs(a[i] - b[i]));}
+  return out;
+}
 
 double manipulability(const moveit::core::RobotState & state,
   const moveit::core::JointModelGroup * group, const moveit::core::LinkModel * tcp)
@@ -86,6 +96,7 @@ public:
     node->get_parameter_or("grasp_set", grasp_set_, grasp_set_);
     node->get_parameter_or("check_collisions", check_collisions_, check_collisions_);
     node->get_parameter_or("report_contacts", report_contacts_, report_contacts_);
+    node->get_parameter_or("pedestal_only", pedestal_only_, pedestal_only_);
     auto & state = scene_.getCurrentStateNonConst();
     state.setToDefaultValues();
     state.setJointGroupPositions("arm_1", kReady);
@@ -97,6 +108,14 @@ public:
   std::vector<Cell> cells() const
   {
     std::vector<Cell> out;
+    if (world_.task().pedestal_height > 0) {
+      Cell c;
+      char id[64];
+      std::snprintf(id, sizeof(id), "pedestal/h%.2f", world_.task().pedestal_height);
+      c.id = id;c.surface = "pedestal";c.pedestal = true;c.cell = world_.handoffCell();
+      out.push_back(c);
+      if (pedestal_only_) {return out;}
+    }
     for (const auto & shelf : world_.shelves()) {
       for (int level = 1; level <= static_cast<int>(shelf.boards.size()); ++level) {
         for (double dx : x_offsets_) {
@@ -173,6 +192,26 @@ public:
       return {{"side", handFrame(in, ex), -in}, {"top_x", handFrame(down, ex), -in},
         {"top_y", handFrame(down, ey), -in}};
     }
+    if (c.pedestal) {
+      // Side grasps from the four horizontal directions (fingers on the two faces across the
+      // approach), level or pitched down 20 deg; leave by lifting, then backing out along the
+      // approach. Top grasps for comparison (lift only).
+      std::vector<Grasp> out;
+      for (const auto & [name, dir] : std::vector<std::pair<std::string, Eigen::Vector3d>>{
+          {"+x", ex}, {"-x", -ex}, {"+y", ey}, {"-y", -ey}})
+      {
+        const Eigen::Vector3d across = Eigen::Vector3d::UnitZ().cross(dir);
+        for (const double deg : {0.0, 20.0}) {
+          const double a = deg * M_PI / 180.0;
+          const Eigen::Vector3d approach = std::cos(a) * dir + std::sin(a) * down;
+          out.push_back({"side" + name + (deg > 0 ? "_dn20" : ""), handFrame(approach, across),
+              -dir});
+        }
+      }
+      out.push_back({"top_x", handFrame(down, ex), Eigen::Vector3d::Zero()});
+      out.push_back({"top_y", handFrame(down, ey), Eigen::Vector3d::Zero()});
+      return out;
+    }
     // Table: leave upwards (out = zero); side grasps from either robot side.
     const Eigen::Vector3d none = Eigen::Vector3d::Zero();
     return {{"top_x", handFrame(down, ex), none}, {"top_y", handFrame(down, ey), none},
@@ -206,6 +245,7 @@ public:
       if (i > 0) {state.setToRandomPositions(group);}
       if (!state.setFromIK(group, target, arm.tcp, 0.05, plan_valid)) {continue;}
       ++r.ik_ok;
+      {std::vector<double> q;state.copyJointGroupPositions(group, q);r.joints.push_back(q);}
       r.best_margin = std::max(r.best_margin, fc::ArmMotion::jointLimitMargin(state, group));
       r.best_manip = std::max(r.best_manip, manipulability(state, group, tcp));
       if (static_cast<int>(solutions.size()) < exit_checks_) {solutions.push_back(state);}
@@ -215,11 +255,12 @@ public:
     for (auto & start : solutions) {
       for (double d : {0.12, 0.08, 0.06}) {
         if (d <= r.exit_d) {break;}
-        if (c.inward == 0 && d < 0.12) {break;}  // table: lift only
+        const bool retreat = (c.inward != 0 || c.pedestal) && g.out.norm() > 0;
+        if (!retreat && d < 0.12) {break;}  // table / top grasps: lift only
         EigenSTL::vector_Isometry3d waypoints;
         Eigen::Isometry3d step = target;
         for (const auto & move : g.pre) {step.translation() += move;waypoints.push_back(step);}
-        if (c.inward != 0) {
+        if (retreat) {
           step.translation() += d * g.out;
           waypoints.push_back(step);
         }
@@ -234,7 +275,7 @@ public:
         }
         double margin = std::numeric_limits<double>::infinity();
         for (const auto & p : path) {margin = std::min(margin, fc::ArmMotion::jointLimitMargin(*p, group));}
-        r.exit_d = c.inward == 0 ? 0.08 : d;r.exit_margin = std::max(r.exit_margin, margin);
+        r.exit_d = retreat ? d : 0.08;r.exit_margin = std::max(r.exit_margin, margin);
         break;
       }
     }
@@ -296,7 +337,7 @@ private:
   int seeds_ = 24, exit_checks_ = 6;
   double plan_margin_ = 0.07, exec_margin_ = 0.05;
   std::vector<double> x_offsets_{-0.15, 0.0, 0.15}, insets_{0.03, 0.10};
-  bool include_table_ = true;
+  bool include_table_ = true, pedestal_only_ = false;
   std::string grasp_set_ = "basic";
   bool check_collisions_ = true;  // debug: false separates reach limits from collisions
   bool report_contacts_ = false;  // debug: list the contacts that block NO_IK combinations
@@ -328,6 +369,9 @@ int main(int argc, char ** argv)
     "best_manipulability,exit_retreat_m,exit_margin_rad\n";
   // Summary: best status per (arm, cell) over grasps.
   std::map<std::string, std::map<std::string, std::string>> best;
+  // Holding postures per arm for the shelf -> hand-off transition metric.
+  struct Postures {std::string cell, grasp;std::vector<std::vector<double>> joints;};
+  std::map<std::string, std::vector<Postures>> shelf_postures, handoff_postures;
   const auto started = std::chrono::steady_clock::now();
   for (const std::string side : {"left", "right"}) {
     const fc::ArmNames arm(side);
@@ -345,6 +389,10 @@ int main(int argc, char ** argv)
           side.c_str(), c.id.c_str(), c.surface.c_str(), c.level, c.dx, c.inset, g.name.c_str(),
           statusOf(r), r.ik_ok, r.seeds, r.best_margin, r.best_manip, r.exit_d, r.exit_margin);
         csv << line;
+        if (std::string(statusOf(r)) == "OK" && g.name.rfind("side", 0) == 0) {
+          if (c.inward != 0) {shelf_postures[side].push_back({c.id, g.name, r.joints});}
+          if (c.pedestal) {handoff_postures[side].push_back({c.id, g.name, r.joints});}
+        }
         if (std::string(statusOf(r)) == "OK") {
           const double score = r.exit_d + r.exit_margin;  // longer exit, then larger margin
           if (score > best_score) {
@@ -369,6 +417,37 @@ int main(int argc, char ** argv)
       if (best[side].count(c.id)) {std::printf("  %-28s %s\n", c.id.c_str(), best[side][c.id].c_str());}
     }
   }
+  // Transition: the smallest largest-joint change between a valid holding posture in the shelf
+  // cell and one at the hand-off (any feasible side grasp pair). Small = the arm only swings;
+  // large (> ~1.5 rad) = a wrist/elbow reconfiguration while carrying the box.
+  std::ofstream tcsv(output + ".transitions.csv");
+  tcsv << "arm,cell,shelf_grasp,handoff_grasp,max_joint_change_rad\n";
+  std::printf("\nShelf -> hand-off transition (smallest max joint change over feasible side grasps)\n");
+  for (const std::string side : {"left", "right"}) {
+    std::printf("\n=== %s arm ===\n", side.c_str());
+    std::map<std::string, std::tuple<double, std::string, std::string>> per_cell;
+    for (const auto & s : shelf_postures[side]) {
+      for (const auto & h : handoff_postures[side]) {
+        double change = 1e9;
+        for (const auto & a : s.joints) {for (const auto & b : h.joints) {change = std::min(change, jointChange(a, b));}}
+        auto it = per_cell.find(s.cell);
+        if (it == per_cell.end() || change < std::get<0>(it->second)) {
+          per_cell[s.cell] = {change, s.grasp, h.grasp};
+        }
+      }
+    }
+    for (const auto & c : cells) {
+      auto it = per_cell.find(c.id);
+      if (it == per_cell.end()) {
+        if (c.inward != 0 && best[side].count(c.id)) {std::printf("  %-28s no feasible pair\n", c.id.c_str());}
+        continue;
+      }
+      const auto & [change, sg, hg] = it->second;
+      std::printf("  %-28s %5.2f rad  (%s -> %s)\n", c.id.c_str(), change, sg.c_str(), hg.c_str());
+      tcsv << side << "," << c.id << "," << sg << "," << hg << "," << change << "\n";
+    }
+  }
+  tcsv.close();
   std::printf("\nCSV: %s\n", output.c_str());
   rclcpp::shutdown();
   return 0;
