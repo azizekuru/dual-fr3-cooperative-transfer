@@ -1,5 +1,7 @@
 #include "fr3_cooperative_control/arm_motion.hpp"
 
+#include <random>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -7,6 +9,8 @@
 #include <optional>
 #include <thread>
 
+#include <Eigen/SVD>
+#include <moveit/collision_detection/collision_common.hpp>
 #include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
 #include <moveit_msgs/srv/get_planning_scene.hpp>
@@ -94,6 +98,7 @@ bool ArmMotion::checkedFinePath(
   double min_joint_margin, bool report)
 {
   const auto * group = state.getJointModelGroup(names_.group);
+  const moveit::core::RobotState start = state;
   if (min_joint_margin >= 0 && jointLimitMargin(state, group) < min_joint_margin) {return false;}
   Eigen::Isometry3d transform = Eigen::Isometry3d::Identity();
   transform.translation() = point(target);
@@ -106,6 +111,7 @@ bool ArmMotion::checkedFinePath(
     if (report) {
       RCLCPP_WARN(node_->get_logger(),
         "FINE PATH INCOMPLETE: checked=%.2f%% points=%zu", 100.0 * fraction, path.size());
+      diagnoseFineStop(scene, path.empty() ? start : *path.back(), target, min_joint_margin);
     }
     return false;
   }
@@ -124,6 +130,66 @@ bool ArmMotion::checkedFinePath(
     }
   }
   return true;
+}
+
+// Why a fine path stopped: try the next 0.5 mm step from the last valid state without checks,
+// then report IK failure, the joint closest to its limit, colliding pairs or a jump, and the
+// Jacobian's smallest singular value there (near 0 = near a singularity: some Cartesian
+// direction needs very large joint motion).
+void ArmMotion::diagnoseFineStop(const planning_scene::PlanningScene & scene,
+  const moveit::core::RobotState & last, const Pose & target, double min_joint_margin)
+{
+  const auto * group = last.getJointModelGroup(names_.group);
+  const auto * tcp_link = last.getLinkModel(names_.tcp);
+  const Eigen::Isometry3d from = last.getGlobalLinkTransform(tcp_link);
+  const double distance = (point(target) - from.translation()).norm();
+  const double s = std::min(1.0, 0.0005 / std::max(distance, 1e-6));
+  Eigen::Isometry3d next = Eigen::Isometry3d::Identity();
+  next.translation() = from.translation() + s * (point(target) - from.translation());
+  next.linear() = Eigen::Quaterniond(from.rotation()).slerp(s, rotation(target)).toRotationMatrix();
+  Eigen::MatrixXd jacobian;
+  double min_singular = -1;
+  if (last.getJacobian(group, tcp_link, Eigen::Vector3d::Zero(), jacobian)) {
+    min_singular = Eigen::JacobiSVD<Eigen::MatrixXd>(jacobian).singularValues().minCoeff();
+  }
+  std::string closest;double closest_margin = std::numeric_limits<double>::infinity();
+  auto worst_joint = [&](const moveit::core::RobotState & st) {
+      closest_margin = std::numeric_limits<double>::infinity();
+      for (const auto & name : group->getVariableNames()) {
+        if (name.size() >= 7 && name.compare(name.size() - 7, 7, "_joint5") == 0) {continue;}
+        const auto & b = st.getRobotModel()->getVariableBounds(name);
+        const double q = st.getVariablePosition(name);
+        const double m = std::min(q - b.min_position_, b.max_position_ - q);
+        if (m < closest_margin) {closest_margin = m;closest = name;}
+      }
+    };
+  moveit::core::RobotState probe(last);
+  std::string reason;
+  if (!probe.setFromIK(group, next, names_.tcp, 0.05)) {
+    reason = "IK has no solution for the next step";
+  } else {
+    probe.update();
+    worst_joint(probe);
+    double jump = 0;
+    for (const auto & name : group->getVariableNames()) {
+      jump = std::max(jump, std::abs(probe.getVariablePosition(name) - last.getVariablePosition(name)));
+    }
+    collision_detection::CollisionRequest request;request.contacts = true;request.max_contacts = 5;
+    request.group_name = names_.group;
+    collision_detection::CollisionResult result;
+    scene.checkCollision(request, result, probe);
+    std::string pairs;
+    for (const auto & [pair, contacts] : result.contacts) {pairs += " [" + pair.first + " <-> " + pair.second + "]";}
+    char text[256];
+    std::snprintf(text, sizeof(text), "next step: joint margin %.3f rad (%s, required %.3f), "
+      "jump %.4f rad (limit 0.02), colliding=%d%s", closest_margin, closest.c_str(),
+      min_joint_margin, jump, result.collision, pairs.c_str());
+    reason = text;
+  }
+  RCLCPP_WARN(node_->get_logger(),
+    "FINE PATH STOP: tcp=(%.3f, %.3f, %.3f), %.1f mm to go; %s; Jacobian min singular value %.4f",
+    from.translation().x(), from.translation().y(), from.translation().z(), distance * 1000,
+    reason.c_str(), min_singular);
 }
 
 void ArmMotion::finePath(
@@ -379,31 +445,127 @@ double ArmMotion::planDuration(const Group::Plan & plan)
   return t.sec + 1e-9 * t.nanosec;
 }
 
+void ArmMotion::reportClearance(const Group::Plan & plan, const std::string & label)
+{
+  planning_scene::PlanningScene scene(group_->getRobotModel());
+  if (!scene.setPlanningSceneMsg(sceneSnapshot())) {return;}
+  auto state = scene.getCurrentState();
+  collision_detection::DistanceRequest request;
+  request.group_name = names_.group;request.enableGroup(scene.getRobotModel());
+  request.acm = &scene.getAllowedCollisionMatrix();
+  request.type = collision_detection::DistanceRequestType::GLOBAL;
+  const auto & points = plan.trajectory.joint_trajectory.points;
+  const auto & joints = plan.trajectory.joint_trajectory.joint_names;
+  double best = std::numeric_limits<double>::infinity();std::string a, b;size_t at = 0;
+  for (size_t i = 0; i < points.size(); ++i) {
+    state.setVariablePositions(joints, points[i].positions);state.update();
+    for (const bool self : {false, true}) {
+      collision_detection::DistanceResult result;
+      if (self) {
+        scene.getCollisionEnv()->distanceSelf(request, result, state);
+      } else {
+        scene.getCollisionEnv()->distanceRobot(request, result, state);
+      }
+      if (result.minimum_distance.distance < best) {
+        best = result.minimum_distance.distance;at = i;
+        a = result.minimum_distance.link_names[0];b = result.minimum_distance.link_names[1];
+      }
+    }
+  }
+  RCLCPP_INFO(node_->get_logger(), "%s CLEARANCE: min %.1f mm between %s and %s at %.0f%% of %zu points",
+    label.c_str(), best * 1000, a.c_str(), b.c_str(),
+    points.size() > 1 ? 100.0 * at / (points.size() - 1) : 0.0, points.size());
+}
+
+double ArmMotion::effectiveDuration(const Group::Plan & plan, double max_angular_speed)
+{
+  return planDuration(plan) * angularStretch(plan.trajectory, max_angular_speed);
+}
+
+bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<double> & best,
+  double & best_change, const std::string & label)
+{
+  planning_scene::PlanningScene scene(group_->getRobotModel());
+  require(scene.setPlanningSceneMsg(sceneSnapshot()), label + " IK scene import failed");
+  const auto * group = scene.getRobotModel()->getJointModelGroup(names_.group);
+  const auto valid = [&scene, margin](moveit::core::RobotState * s,
+    const moveit::core::JointModelGroup * joints, const double * values) {
+      s->setJointGroupPositions(joints, values);s->update();
+      return jointLimitMargin(*s, joints) >= margin && !scene.isStateColliding(*s);
+    };
+  Eigen::Isometry3d target = Eigen::Isometry3d::Identity();
+  target.translation() = point(target_pose);
+  target.linear() = rotation(target_pose).toRotationMatrix();
+  std::vector<double> current;
+  scene.getCurrentState().copyJointGroupPositions(group, current);
+  std::mt19937 rng(std::random_device{}());
+  std::uniform_real_distribution<double> perturb(-0.5, 0.5);
+  int solutions = 0, raw = 0, margin_fail = 0, collision_fail = 0;best_change = 1e9;
+  for (int attempt = 0; attempt < 16 && solutions < 6; ++attempt) {
+    auto state = scene.getCurrentState();
+    if (attempt > 0 && attempt <= 8) {
+      auto near = current;
+      for (auto & q : near) {q += perturb(rng);}
+      state.setJointGroupPositions(group, near);state.enforceBounds(group);
+    } else if (attempt > 8) {
+      state.setToRandomPositions(group);
+    }
+    const auto seed = state;
+    if (!state.setFromIK(group, target, names_.tcp, 0.05, valid)) {
+      auto plain = seed;  // diagnosis: plain IK, then each check
+      if (plain.setFromIK(group, target, names_.tcp, 0.05)) {
+        ++raw;plain.update();
+        if (jointLimitMargin(plain, group) < margin) {++margin_fail;}
+        if (scene.isStateColliding(plain)) {++collision_fail;}
+      }
+      continue;
+    }
+    std::vector<double> joints;state.copyJointGroupPositions(group, joints);
+    double change = 0;
+    for (size_t i = 0; i < joints.size(); ++i) {change = std::max(change, std::abs(joints[i] - current[i]));}
+    ++solutions;
+    if (change < best_change) {best_change = change;best = joints;}
+  }
+  RCLCPP_INFO(node_->get_logger(),
+    "%s IK: %d valid (<= 16 seeds), closest max joint change %.2f rad; invalid IK solutions: %d "
+    "(margin < %.2f: %d, colliding: %d)", label.c_str(), solutions,
+    solutions ? best_change : 0.0, raw, margin, margin_fail, collision_fail);
+  return solutions > 0;
+}
+
 double ArmMotion::angularStretch(const moveit_msgs::msg::RobotTrajectory & trajectory,
   double max_angular_speed, double * peak_out)
 {
   const auto & points = trajectory.joint_trajectory.points;
   const auto & joints = trajectory.joint_trajectory.joint_names;
   if (peak_out) {*peak_out = 0;}
-  if (points.size() < 2 || max_angular_speed <= 0) {return 1.0;}
+  if (points.size() < 2) {return 1.0;}
   moveit::core::RobotState state(group_->getRobotModel());
   state.setToDefaultValues();
   const auto * tcp_link = state.getRobotModel()->getLinkModel(names_.tcp);
-  auto orientation = [&](const trajectory_msgs::msg::JointTrajectoryPoint & p) {
+  auto pose = [&](const trajectory_msgs::msg::JointTrajectoryPoint & p) {
       state.setVariablePositions(joints, p.positions);state.update();
-      return Eigen::Quaterniond(state.getGlobalLinkTransform(tcp_link).rotation());
+      return state.getGlobalLinkTransform(tcp_link);
     };
-  double peak = 0;
-  Eigen::Quaterniond last = orientation(points.front());
+  double peak_w = 0, peak_v = 0;
+  Eigen::Isometry3d last = pose(points.front());
   for (size_t i = 1; i < points.size(); ++i) {
-    const Eigen::Quaterniond q = orientation(points[i]);
+    const Eigen::Isometry3d now = pose(points[i]);
     const double dt = rclcpp::Duration(points[i].time_from_start).seconds() -
       rclcpp::Duration(points[i - 1].time_from_start).seconds();
-    if (dt > 1e-6) {peak = std::max(peak, last.angularDistance(q) / dt);}
-    last = q;
+    if (dt > 1e-6) {
+      peak_w = std::max(peak_w, Eigen::Quaterniond(last.rotation()).angularDistance(
+        Eigen::Quaterniond(now.rotation())) / dt);
+      peak_v = std::max(peak_v, (now.translation() - last.translation()).norm() / dt);
+    }
+    last = now;
   }
-  if (peak_out) {*peak_out = peak;}
-  return std::max(1.0, peak / max_angular_speed);
+  if (peak_out) {*peak_out = peak_w;}
+  last_peak_linear_ = peak_v;
+  double k = 1.0;
+  if (max_angular_speed > 0) {k = std::max(k, peak_w / max_angular_speed);}
+  if (max_linear_speed_ > 0) {k = std::max(k, peak_v / max_linear_speed_);}
+  return k;
 }
 
 double ArmMotion::limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & trajectory,
@@ -415,8 +577,9 @@ double ArmMotion::limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & traje
   if (points.size() < 2) {return 1.0;}
   const double before = rclcpp::Duration(points.back().time_from_start).seconds();
   if (k <= 1.0) {
-    RCLCPP_INFO(node_->get_logger(), "CARRY ANGULAR LIMIT %s: peak hand_w=%.2f rad/s <= %.2f",
-      label.c_str(), peak, max_angular_speed);
+    RCLCPP_INFO(node_->get_logger(),
+      "CARRY SPEED LIMIT %s: peak hand_w=%.2f rad/s (<= %.2f), hand_v=%.2f m/s (<= %.2f)",
+      label.c_str(), peak, max_angular_speed, last_peak_linear_, max_linear_speed_);
     return 1.0;
   }
   for (auto & p : points) {
@@ -426,8 +589,9 @@ double ArmMotion::limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & traje
     for (auto & a : p.accelerations) {a /= k * k;}
   }
   RCLCPP_INFO(node_->get_logger(),
-    "CARRY ANGULAR LIMIT %s: peak hand_w=%.2f rad/s > %.2f, slowed x%.2f (%.1f -> %.1f s)",
-    label.c_str(), peak, max_angular_speed, k, before, before * k);
+    "CARRY SPEED LIMIT %s: peak hand_w=%.2f rad/s (limit %.2f), hand_v=%.2f m/s (limit %.2f), "
+    "slowed x%.2f (%.1f -> %.1f s)", label.c_str(), peak, max_angular_speed, last_peak_linear_,
+    max_linear_speed_, k, before, before * k);
   return k;
 }
 

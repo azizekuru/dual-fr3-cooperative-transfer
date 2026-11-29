@@ -227,10 +227,18 @@ def generate_launch_description():
                               description='Hand-off pedestal height (m); -1: 0.08 in u_cell'),
         DeclareLaunchArgument('pedestal_size', default_value='0.06'),
         DeclareLaunchArgument('table_transfer', default_value='auto',
-                              choices=['auto', 'pedestal', 'pitched', 'topdown', 'side'],
-                              description='Table hand-off: pitched (20 deg side grasp kept by both '
-                                          'arms, no roll), topdown (turn during the transfer) or '
+                              choices=['auto', 'pedestal', 'topdown', 'side'],
+                              description='Table hand-off: pedestal (level side grasps, auto with '
+                                          'a pedestal), topdown (turn during the transfer) or '
                                           'side (turn next to the table)'),
+        DeclareLaunchArgument('keep_up_face', default_value='true', choices=['true', 'false'],
+                              description='The face that is up at each pick stays up '
+                                          '(plans that would flip the box are rejected)'),
+        DeclareLaunchArgument('shelf_approach', default_value='ik', choices=['ik', 'search'],
+                              description='Right arm to the shelf front: ik (as the left arm to '
+                                          'the hand-off) or the former randomized search'),
+        DeclareLaunchArgument('carry_linear_velocity', default_value='0.30',
+                              description='Holding the box: max hand speed (m/s)'),
         DeclareLaunchArgument('verify', default_value='fast', choices=['full', 'fast'],
                               description='fast (default): hold/observation windows x0.2; full: original lengths'),
         DeclareLaunchArgument('rigid_grasp', default_value='false', choices=['true', 'false'],
@@ -263,10 +271,13 @@ def setup(context):
         'speed_scale': float(LaunchConfiguration('speed_scale').perform(context)),
         **{name: float(LaunchConfiguration(name).perform(context))
            for name in ('free_velocity', 'free_acceleration', 'carry_velocity',
-                        'carry_acceleration', 'carry_angular_velocity')},
+                        'carry_acceleration', 'carry_angular_velocity',
+                        'carry_linear_velocity')},
         'rigid_grasp': LaunchConfiguration('rigid_grasp').perform(context) == 'true',
         'verify': LaunchConfiguration('verify').perform(context),
         'table_transfer': LaunchConfiguration('table_transfer').perform(context),
+        'keep_up_face': LaunchConfiguration('keep_up_face').perform(context) == 'true',
+        'shelf_approach': LaunchConfiguration('shelf_approach').perform(context),
     }
     single_process = LaunchConfiguration('single_process').perform(context) == 'true'
     compartment_mode = LaunchConfiguration('world_layout').perform(context) == 'compartment'
@@ -279,7 +290,7 @@ def setup(context):
     task['pedestal_height'] = (0.08 if cell is not None else 0.0) if height < 0 else height
     task['pedestal_size'] = float(LaunchConfiguration('pedestal_size').perform(context))
     if task['table_transfer'] == 'auto':
-        task['table_transfer'] = 'pedestal' if task['pedestal_height'] > 0 else 'pitched'
+        task['table_transfer'] = 'pedestal' if task['pedestal_height'] > 0 else 'topdown'
     world = 'placement.sdf'
     robot_file = ''
     shelf_contact_topic = ('/world/empty/model/fr3_duo_gazebo/link/shelf_2_link/sensor/'

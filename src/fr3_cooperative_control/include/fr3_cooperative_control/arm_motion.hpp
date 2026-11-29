@@ -103,9 +103,27 @@ public:
   // Returns the applied stretch factor (1 = unchanged).
   double limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & trajectory,
     double max_angular_speed, const std::string & label);
+  // Also cap the TCP linear speed (m/s, <= 0: none) in the same stretch: the held box rocked
+  // 5.8 deg in the right grasp when a direct carry reached 0.44 m/s.
+  void setCarryLinearLimit(double max_linear_speed) {max_linear_speed_ = max_linear_speed;}
   // Stretch factor limitTcpAngularSpeed would apply (>= 1), and the peak TCP turn rate.
   double angularStretch(const moveit_msgs::msg::RobotTrajectory & trajectory,
     double max_angular_speed, double * peak = nullptr);
+
+  // Execution time of a timed plan after the carry turn-rate cap (= planned duration when the
+  // hand never turns faster than max_angular_speed; max_angular_speed <= 0: no cap).
+  double effectiveDuration(const Group::Plan & plan, double max_angular_speed);
+  // IK for a target pose, shared by both arms: up to 16 seeds (current, near-current, random),
+  // full-state collision check (held box included) and `margin` joint margin; the valid
+  // posture closest to the current joints (smallest largest-joint change) - the least
+  // reconfiguration. Logs the reasons when no posture is valid.
+  bool closestIk(const Pose & target, double margin, std::vector<double> & best,
+    double & best_change, const std::string & label);
+
+  // Diagnosis: the smallest distance along a plan between this arm (its links and the held box)
+  // and everything else (world objects such as the box on the pedestal, and the fixed cell parts:
+  // table, pedestal, racks, neighbour cubes, the other arm), with the closest pair.
+  void reportClearance(const Group::Plan & plan, const std::string & label);
 
   // Duration of a timed plan (seconds).
   static double planDuration(const Group::Plan & plan);
@@ -120,12 +138,15 @@ public:
 private:
   void finePath(const Pose & target, robot_trajectory::RobotTrajectory & trajectory,
     double min_joint_margin);
+  void diagnoseFineStop(const planning_scene::PlanningScene & scene,
+    const moveit::core::RobotState & last, const Pose & target, double min_joint_margin);
   robot_trajectory::RobotTrajectory timeShelfDescent(
     const robot_trajectory::RobotTrajectory & raw, double scale);
 
   rclcpp::Node::SharedPtr node_;
   ArmNames names_;
   MotionProfile profile_;
+  double max_linear_speed_ = 0.0, last_peak_linear_ = 0.0;
   std::function<void()> before_plan_, before_execute_;
   std::unique_ptr<Group> group_;
   std::unique_ptr<moveit::planning_interface::PlanningSceneInterface> scene_;

@@ -76,9 +76,18 @@ struct TaskConfig
   double free_velocity = 0.7, free_acceleration = 0.40;  // 1.0 overshot joint4's limit
   double carry_velocity = 0.30, carry_acceleration = 0.10;
   double carry_angular_velocity = 0.8;  // rad/s TCP turn-rate cap while holding the box
+  double carry_linear_velocity = 0.30;  // m/s TCP speed cap while holding the box
   // Table hand-off grasp: "pitched" (20 deg pitched-down side grasp kept from shelf to table
   // and table to shelf: no roll), "topdown" (turn during the transfer), "side" (former).
   std::string table_transfer = "pitched";
+  // The face that is up when an arm picks the box stays up through every plan (candidates that
+  // would turn the box onto another face are rejected, fallbacks included) and is checked after
+  // each placement. false: the former behaviour (any resting face accepted).
+  bool keep_up_face = true;
+  // Right arm transfer to the shelf front: "ik" (as the left arm to the hand-off: closest IK
+  // posture, hand turned about the vertical only, best of 3 plans by execution time) with the
+  // former randomized two-stage search as fallback; "search": that search only.
+  std::string shelf_approach = "ik";
   // Gazebo collision name of the target board ("" = "<shelf>_level_<level>_collision").
   std::string target_support_collision;
 

@@ -78,6 +78,7 @@ public:
     fc::setVerifyMode(task_.verify);
     contacts_.addSurface("TABLE", "/placement/table_contacts", "", false);
     contacts_.setGazeboZOffset(task_.gazebo_z_offset);
+    motion_.setCarryLinearLimit(task_.carry_linear_velocity);
     if (task_.rigid_grasp) {
       left_weld_ = std::make_unique<fc::BoxWeld>(node_, "left");
       right_weld_ = std::make_unique<fc::BoxWeld>(node_, "right");
@@ -121,12 +122,23 @@ public:
     arm().setJointValueTarget(std::vector<double>{0, -0.785, 0, -2.356, 0, 1.571, 0.785});
     executePlan();motion_.waitAt(nullptr);
     addBox(initial);allowFingers();
+    up_face_ = fc::upFace(rotation(initial));
+    RCLCPP_INFO(node_->get_logger(), "UP FACE: box face (%.0f, %.0f, %.0f) is up%s",
+      up_face_.x(), up_face_.y(), up_face_.z(),
+      task_.keep_up_face ? " and must stay up" : " (rule off)");
     // Rehearse the grasp candidates (planning only) and take the first that can approach, lift
     // and retreat with joint margin: straight side grasp, then hand pitched 20/35 deg down.
     const PickChoice choice = choosePickGrasp(initial);
     const Pose pick = choice.pick;
     const Pose pre = choice.pre;
-    arm().setJointValueTarget(choice.pre_joints);executePlan();motion_.waitAt(&pre);
+    // As on the right arm: best of 3 plans to the pre-grasp posture (shortest duration).
+    arm().setJointValueTarget(choice.pre_joints);
+    executePlan(nullptr, [this](const Group::Plan & plan) {
+        motion_.reportClearance(plan, "LEFT PICK APPROACH");  // as on the right arm
+        carrySafe();
+        require(arm().execute(plan) == moveit::core::MoveItErrorCode::SUCCESS, "Execution failed");
+      }, 3);
+    motion_.waitAt(&pre);
     motion_.linear(pick);motion_.waitAt(&pick);
     RCLCPP_INFO(node_->get_logger(), "PICK TARGET SETTLED: closing gripper now");
     gripper_.command(fc::kGraspTarget, true);
@@ -223,8 +235,7 @@ public:
       };
     // Among accepted routes, the shortest after the turn-rate cap: needless rotation costs time.
     const auto effective = [this](const Group::Plan & plan) {
-        return fc::ArmMotion::planDuration(plan) *
-               motion_.angularStretch(plan.trajectory, task_.carry_angular_velocity);
+        return motion_.effectiveDuration(plan, task_.carry_angular_velocity);
       };
     Pose table = transfer_target("side");
     bool executed = false;
@@ -245,6 +256,9 @@ public:
         double best_change = 1e9;
         for (int variant = 0; variant < variants; ++variant) {
           const Pose candidate = transfer_target(mode, variant, height);
+          if (!keepsUpFace(rotation(candidate) * reference_angle, "TABLE TRANSFER target")) {
+            continue;
+          }
           std::vector<double> joints;double change = 0;
           if (closestTransferIk(candidate, joints, change, mode, variant, height) &&
             change < best_change)
@@ -257,6 +271,8 @@ public:
       if (!use_ik) {
         RCLCPP_WARN(node_->get_logger(),
           "TABLE TRANSFER %s: no valid posture; falling back to the side target", mode.c_str());
+        require(keepsUpFace(rotation(table) * reference_angle, "TABLE TRANSFER side fallback"),
+          "No table transfer target keeps the box's up face (keep_up_face)");
       }
     }
     try {
@@ -271,6 +287,8 @@ public:
         error.what());
       desired_center.z() = handoff.surface + 0.20;  // the side target's arrival height
       table = transfer_target("side");
+      require(keepsUpFace(rotation(table) * reference_angle, "TABLE TRANSFER side fallback"),
+        "No table transfer target keeps the box's up face (keep_up_face)");
       arm().setPoseTarget(table);
       executePlan(clear_of_table, run, 3, effective);
     }
@@ -409,57 +427,10 @@ private:
   bool closestTransferIk(const Pose & target_pose, std::vector<double> & best,
     double & best_change, const std::string & mode, int variant, double height)
   {
-    constexpr double kPlanMargin = 0.07;
-    planning_scene::PlanningScene scene(arm().getRobotModel());
-    require(scene.setPlanningSceneMsg(motion_.sceneSnapshot()), "Transfer IK scene import failed");
-    const auto * group = scene.getRobotModel()->getJointModelGroup(names_.group);
-    const auto valid = [&scene](moveit::core::RobotState * s,
-      const moveit::core::JointModelGroup * joints, const double * values) {
-        s->setJointGroupPositions(joints, values);s->update();
-        return fc::ArmMotion::jointLimitMargin(*s, joints) >= kPlanMargin &&
-               !scene.isStateColliding(*s);
-      };
-    Eigen::Isometry3d target = Eigen::Isometry3d::Identity();
-    target.translation() = point(target_pose);
-    target.linear() = rotation(target_pose).toRotationMatrix();
-    std::vector<double> current;
-    scene.getCurrentState().copyJointGroupPositions(group, current);
-    std::mt19937 rng(std::random_device{}());
-    std::uniform_real_distribution<double> perturb(-0.5, 0.5);
-    int solutions = 0, raw = 0, margin_fail = 0, collision_fail = 0;best_change = 1e9;
-    // 16 seeds, stop after 6 valid postures (the search took 29 s with 40 seeds x 4 targets).
-    for (int attempt = 0; attempt < 16 && solutions < 6; ++attempt) {
-      auto state = scene.getCurrentState();
-      if (attempt > 0 && attempt <= 8) {
-        auto near = current;
-        for (auto & q : near) {q += perturb(rng);}
-        state.setJointGroupPositions(group, near);state.enforceBounds(group);
-      } else if (attempt > 8) {
-        state.setToRandomPositions(group);
-      }
-      const auto seed = state;
-      if (!state.setFromIK(group, target, tcp(), 0.05, valid)) {
-        // Diagnosis: why no valid posture from this seed (plain IK, then each check).
-        auto plain = seed;
-        if (plain.setFromIK(group, target, tcp(), 0.05)) {
-          ++raw;plain.update();
-          if (fc::ArmMotion::jointLimitMargin(plain, group) < kPlanMargin) {++margin_fail;}
-          if (scene.isStateColliding(plain)) {++collision_fail;}
-        }
-        continue;
-      }
-      std::vector<double> joints;state.copyJointGroupPositions(group, joints);
-      double change = 0;
-      for (size_t i = 0; i < joints.size(); ++i) {change = std::max(change, std::abs(joints[i] - current[i]));}
-      ++solutions;
-      if (change < best_change) {best_change = change;best = joints;}
-    }
-    RCLCPP_INFO(node_->get_logger(),
-      "TABLE TRANSFER IK (%s, %.0f cm, variant %d): %d valid (<= 16 seeds), closest max "
-      "joint change %.2f rad; invalid IK solutions: %d (margin < %.2f: %d, colliding: %d)",
-      mode.c_str(), height * 100, variant, solutions, solutions ? best_change : 0.0, raw, kPlanMargin,
-      margin_fail, collision_fail);
-    return solutions > 0;
+    char label[96];
+    std::snprintf(label, sizeof(label), "TABLE TRANSFER (%s, %.0f cm, variant %d)", mode.c_str(),
+      height * 100, variant);
+    return motion_.closestIk(target_pose, 0.07, best, best_change, label);
   }
 
   // Cartesian straight-line approach from the current state, validated like the OMPL
@@ -686,6 +657,8 @@ private:
     const bool keep = task_.table_transfer == "pedestal" || hand_down_dot > 0.17;
     const Eigen::Quaterniond desired_box = keep ?
       fc::nearestCubeRotation(rotation(box)) : Eigen::Quaterniond(half, half, 0, 0);
+    require(keepsUpFace(desired_box, "TABLE APPROACH"),
+      "The table approach would turn the box onto another face (keep_up_face)");
     const Eigen::Quaterniond aligned = desired_box * relative_angle.inverse();
     goal = tcp_pose;
     goal.orientation.w = aligned.w();goal.orientation.x = aligned.x();
@@ -889,6 +862,22 @@ private:
       "PLACE TEST PASSED: box=(%.5f, %.5f, %.5f) xy_error=%.3f mm release_slip=%.3f mm tilt=%.3f deg",
       current_box.position.x, current_box.position.y, current_box.position.z,
       xy_error(current_box) * 1000, max_slip * 1000, box_.tilt(current_box) * 180 / M_PI);
+    const double face_error = fc::upFaceError(rotation(current_box), up_face_);
+    RCLCPP_INFO(node_->get_logger(), "UP FACE %s: face (%.0f, %.0f, %.0f) %.2f deg from up",
+      face_error < fc::kUpFaceTolerance ? "KEPT" : "CHANGED", up_face_.x(), up_face_.y(),
+      up_face_.z(), face_error * 180 / M_PI);
+    require(!task_.keep_up_face || face_error < fc::kUpFaceTolerance,
+      "Placed box rests on another face (keep_up_face)");
+  }
+
+  // keep_up_face: would the box, oriented as `box`, still have its pick-time up face up?
+  bool keepsUpFace(const Eigen::Quaterniond & box, const char * what)
+  {
+    const double error = fc::upFaceError(box, up_face_);
+    if (!task_.keep_up_face || error < fc::kUpFaceTolerance) {return true;}
+    RCLCPP_WARN(node_->get_logger(), "%s rejected: the box's up face would be %.0f deg from up",
+      what, error * 180 / M_PI);
+    return false;
   }
 
   void freeSpeed()
@@ -930,12 +919,13 @@ private:
     // Pedestal hand-off: the level (0 deg) side grasp first - placed on the pedestal as it is.
     const bool pitched = task_.table_transfer == "pitched";
     const bool on_pedestal = task_.table_transfer == "pedestal";
-    const std::vector<double> pitches = pitched ? std::vector<double>{20.0} :
-      on_pedestal ? std::vector<double>{0.0} : std::vector<double>{0.0, 20.0, 35.0};
-    const std::vector<double> others = pitched ? std::vector<double>{0.0, 35.0} :
-      std::vector<double>{20.0, 35.0};
+    // Rule (user, 2026-11-30): the box is never held tilted - level (0 deg) side grasps only,
+    // in every mode and without pitched fallbacks.
+    (void)pitched;(void)on_pedestal;
+    const std::vector<double> pitches{0.0};
+    const std::vector<double> others;
     for (const bool any_pitch : {false, true}) {
-    if (any_pitch && pitches.size() == 3) {break;}
+    if (any_pitch) {break;}
     if (any_pitch) {
       RCLCPP_WARN(node_->get_logger(), "PICK GRASP: preferred pitch not feasible; trying others");
     }
@@ -1182,6 +1172,7 @@ private:
   rclcpp::Node::SharedPtr node_;
   fc::ArmNames names_;
   fc::TaskConfig task_;
+  Eigen::Vector3d up_face_ = Eigen::Vector3d::UnitZ();  // box-frame face up at the pick
   fc::BoxTracker box_;
   fc::Gripper gripper_;
   fc::ContactMonitor contacts_;

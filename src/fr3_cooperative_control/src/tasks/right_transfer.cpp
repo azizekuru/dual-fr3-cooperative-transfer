@@ -87,6 +87,7 @@ public:
     node_->get_parameter_or<std::string>("target_contacts_topic", shelf_topic, shelf_topic);
     contacts_.addSurface("TABLE", "/placement/table_contacts", "", false);
     contacts_.setGazeboZOffset(task_.gazebo_z_offset);
+    motion_.setCarryLinearLimit(task_.carry_linear_velocity);
     contacts_.addSurface("SHELF", shelf_topic, rightPolicy(task_).support_collision, true,
       [this] {return monitor_shelf_.load();});
   }
@@ -135,6 +136,10 @@ public:
     gripper_.command(0.04, false);
     park(arm());
     const auto initial = box_.stable();
+    up_face_ = fc::upFace(rotation(initial));
+    RCLCPP_INFO(node_->get_logger(), "UP FACE: box face (%.0f, %.0f, %.0f) is up%s",
+      up_face_.x(), up_face_.y(), up_face_.z(),
+      task_.keep_up_face ? " and must stay up" : " (rule off)");
     require((point(initial) - point(table_box)).norm() < 0.001, "Box moved while parking arms");
     safe();addBox(initial);
     Pose pick, pre;
@@ -352,6 +357,70 @@ private:
     throw std::runtime_error("No additional lift with enough joint margin");
   }
 
+  // Carry to the shelf front, the same way the left arm carries to the hand-off: the current
+  // hand turned about the vertical only (approach into the shelf; the box keeps its up face),
+  // closest valid IK posture, best of 3 plans by execution time after the turn-rate cap, each
+  // accepted only if checkShelfTransfer passes (floor, no early shelf entry, joint margin).
+  // Returns false before any motion to fall back to the randomized two-stage search.
+  bool transferToShelfFrontIk(const Eigen::Vector3d & relative,
+    const Eigen::Quaterniond & relative_angle, Eigen::Quaterniond & aligned)
+  {
+    const Eigen::Quaterniond hand = rotation(arm().getCurrentPose(tcp()).pose);
+    Eigen::Vector3d approach = hand * Eigen::Vector3d::UnitZ();approach.z() = 0;
+    if (approach.norm() < 0.3) {
+      RCLCPP_INFO(node_->get_logger(), "SHELF FRONT IK: top-down grasp; using the search");
+      return false;
+    }
+    const double turn = std::atan2(inward_, 0.0) - std::atan2(approach.y(), approach.x());
+    aligned = nearestCubeRotation(
+      Eigen::Quaterniond(Eigen::AngleAxisd(turn, Eigen::Vector3d::UnitZ())) * hand *
+      relative_angle) * relative_angle.inverse();
+    if (task_.keep_up_face &&
+      fc::upFaceError(aligned * relative_angle, up_face_) > fc::kUpFaceTolerance)
+    {
+      RCLCPP_WARN(node_->get_logger(), "SHELF FRONT IK: would turn the box; using the search");
+      return false;
+    }
+    Pose front;
+    front.orientation.w = aligned.w();front.orientation.x = aligned.x();
+    front.orientation.y = aligned.y();front.orientation.z = aligned.z();
+    const Eigen::Vector3d tcp_target = frontCenter() - aligned * relative;
+    front.position.x = tcp_target.x();front.position.y = tcp_target.y();
+    front.position.z = tcp_target.z();
+    std::vector<double> joints;double change = 0;
+    if (!motion_.closestIk(front, 0.07, joints, change, "SHELF FRONT")) {return false;}
+    auto scene = std::make_shared<planning_scene::PlanningScene>(arm().getRobotModel());
+    require(scene->setPlanningSceneMsg(motion_.sceneSnapshot()), "Shelf front scene import failed");
+    const double y_limit = limitBefore(0.118);  // must stay in front of the shelf opening
+    bool executed = false;
+    fc::PlanOptions options;
+    options.attempts = 10;options.clamp_start = true;options.log_attempts = true;
+    options.best_of = 3;
+    options.cost = [this](const Group::Plan & plan) {
+        return motion_.effectiveDuration(plan, task_.carry_angular_velocity);
+      };
+    arm().setJointValueTarget(joints);
+    try {
+      motion_.executePlan(options,
+        [&](const Group::Plan & plan) {
+          return checkShelfTransfer(plan.trajectory, *scene, relative, relative_angle, y_limit,
+            "front-ik");
+        },
+        [&](const Group::Plan & plan) {
+          executed = true;
+          RCLCPP_INFO(node_->get_logger(), "SHELF TRANSFER START (IK front, %.1f s planned)",
+            fc::ArmMotion::planDuration(plan));
+          executeShelfTransfer(plan.trajectory, relative, relative_angle);
+        });
+    } catch (const std::exception & error) {
+      if (executed) {throw;}
+      RCLCPP_WARN(node_->get_logger(), "SHELF FRONT IK NOT PLANNED (%s); using the search",
+        error.what());
+      return false;
+    }
+    return true;
+  }
+
   bool checkShelfTransfer(
     const moveit_msgs::msg::RobotTrajectory & msg, const planning_scene::PlanningScene & scene,
     const Eigen::Vector3d & relative, const Eigen::Quaterniond & relative_angle,
@@ -452,6 +521,13 @@ private:
             pass + 1, attempt + 1, variant);
           const Eigen::Quaterniond q = nearestCubeRotation(nominal[variant] * relative_angle) *
             relative_angle.inverse();
+          if (task_.keep_up_face &&
+            fc::upFaceError(q * relative_angle, up_face_) > fc::kUpFaceTolerance)
+          {
+            RCLCPP_INFO(node_->get_logger(),
+              "SHELF SEARCH variant=%zu skipped: it would turn the box onto another face", variant);
+            continue;
+          }
           Eigen::Isometry3d end = Eigen::Isometry3d::Identity();
           end.linear() = q.toRotationMatrix();
           end.translation() = cell_.center + Eigen::Vector3d(0, 0, 0.0002) - q * relative;
@@ -722,14 +798,20 @@ private:
     arm().setMaxAccelerationScalingFactor(task_.carry_acceleration);
     arm().setPlanningTime(2.0);
     ShelfTransfer transfer;
-    Eigen::Quaterniond aligned = chooseShelfApproach(relative, relative_angle, transfer);
-    RCLCPP_INFO(node_->get_logger(), "SHELF TRANSFER TURN START");
-    executeShelfTransfer(transfer.turn.trajectory, relative, relative_angle);
-    motion_.waitAt(&transfer.midpoint, 0.001, 0.005);
-    double middle_drift = 0, middle_angle = 0;
-    holdAt("SHELF TRANSFER MIDPOINT", reference, reference_angle, middle_drift, middle_angle,
-      1.5);
-    RCLCPP_INFO(node_->get_logger(), "SHELF TRANSFER ADVANCE START");
+    Eigen::Quaterniond aligned;
+    // Same as the left arm to the hand-off: IK first, then the shortest plan to the front.
+    const bool direct = task_.shelf_approach == "ik" &&
+      transferToShelfFrontIk(relative, relative_angle, aligned);
+    if (!direct) {
+      aligned = chooseShelfApproach(relative, relative_angle, transfer);
+      RCLCPP_INFO(node_->get_logger(), "SHELF TRANSFER TURN START");
+      executeShelfTransfer(transfer.turn.trajectory, relative, relative_angle);
+      motion_.waitAt(&transfer.midpoint, 0.001, 0.005);
+      double middle_drift = 0, middle_angle = 0;
+      holdAt("SHELF TRANSFER MIDPOINT", reference, reference_angle, middle_drift, middle_angle,
+        1.5);
+      RCLCPP_INFO(node_->get_logger(), "SHELF TRANSFER ADVANCE START");
+    }
     Pose goal = hand;bool level = false;
     for (int attempt = 0; attempt < 3; ++attempt) {
       if (attempt > 0) {
@@ -745,7 +827,7 @@ private:
       goal.position.x = target.x();goal.position.y = target.y();goal.position.z = target.z();
       RCLCPP_INFO(node_->get_logger(), "SHELF ALIGN START: correction %d/3", attempt + 1);
       if (attempt == 0) {
-        executeShelfTransfer(transfer.advance, relative, relative_angle);
+        if (!direct) {executeShelfTransfer(transfer.advance, relative, relative_angle);}
       } else {
         motion_.linear(goal, 0.01, LinearMode::normal, kExecJointMargin);
       }
@@ -853,6 +935,12 @@ private:
       "RIGHT SHELF PLACE PASSED: box=(%.5f, %.5f, %.5f) xy_error=%.3f mm release_slip=%.3f mm tilt=%.3f deg",
       box.position.x, box.position.y, box.position.z, xy_error(box) * 1000,
       release_slip * 1000, box_.tilt(box) * 180 / M_PI);
+    const double face_error = fc::upFaceError(rotation(box), up_face_);
+    RCLCPP_INFO(node_->get_logger(), "UP FACE %s: face (%.0f, %.0f, %.0f) %.2f deg from up",
+      face_error < fc::kUpFaceTolerance ? "KEPT" : "CHANGED", up_face_.x(), up_face_.y(),
+      up_face_.z(), face_error * 180 / M_PI);
+    require(!task_.keep_up_face || face_error < fc::kUpFaceTolerance,
+      "Placed box rests on another face (keep_up_face)");
     // Do not leave the arm in front of the shelf: return to the ready (home) posture.
     RCLCPP_INFO(node_->get_logger(), "RIGHT RETURN HOME START");
     contacts_.setCarrying(false);  // released: the box resting in the shelf is expected
@@ -928,13 +1016,25 @@ private:
   {
     const double rest_z = world_->handoffCell().center.z();
     const auto end = Wall::now() + 10s;int64_t since = -1;
+    int no_contact = 0, bad_height = 0, samples = 0;double last_dz = 0;
     while (Wall::now() < end) {
       safe();const auto box = box_.fresh();const auto now = node_->now().nanoseconds();
+      ++samples;last_dz = box.position.z - rest_z;
+      if (!onTable()) {++no_contact;}
+      if (std::abs(last_dz) > 0.001) {++bad_height;}
       if (!onTable() || std::abs(box.position.z - rest_z) > 0.001) {since = -1;} else if (since < 0) {
         since = now;
       } else if (now - since > fc::holdNanoseconds(0.5)) {return;}
       std::this_thread::sleep_for(100ms);
     }
+    const auto table = contacts_.surfaceBox("TABLE");const auto support = contacts_.support();
+    const auto age = [](const fc::ContactStamp & c) {
+        return c.seen ? std::chrono::duration<double>(Wall::now() - c.wall).count() : -1.0;
+      };
+    RCLCPP_ERROR(node_->get_logger(),
+      "TABLE SUPPORT DIAG: samples=%d no_contact=%d bad_height=%d last dz=%.3f mm; last table "
+      "sensor box contact %.1f s ago, last box sensor support %.1f s ago (-1 = never)", samples,
+      no_contact, bad_height, last_dz * 1000, age(table), age(support));
     throw std::runtime_error("Table support not verified before right pickup");
   }
   const std::vector<double> ready_joints_{0, -0.785, 0, -2.356, 0, 1.571, 0.785};
@@ -1114,7 +1214,8 @@ private:
     // then 20 deg pitched ones; pitched hand-off: 20 deg only.
     const bool on_pedestal = task_.table_transfer == "pedestal";
     std::vector<double> pitches;
-    if (on_pedestal) {pitches = {0.0, 20.0};} else if (task_.table_transfer == "pitched") {pitches = {20.0};}
+    // Rule (user, 2026-11-30): never hold the box tilted - level side grasps only.
+    if (on_pedestal) {pitches = {0.0};}
     for (const double pitch_deg : pitches) {
       const double a = pitch_deg * M_PI / 180.0;
       for (const auto & [name, dir] : on_pedestal ?
@@ -1174,16 +1275,20 @@ private:
       if (!arm().setJointValueTarget(joints)) {continue;}
       // As on the left arm: replan the same (nearby) candidate before falling back to a
       // random IK seed, which tends to give low joint margins and long reconfigurations.
-      Group::Plan plan;bool planned = false;
-      for (int replan = 0; replan < 5 && !planned; ++replan) {
+      // As on the left arm: up to 3 plans to the same posture, the shortest is executed.
+      Group::Plan plan;int planned = 0;
+      for (int replan = 0; replan < 6 && planned < 3; ++replan) {
         arm().setStartStateToCurrentState();
-        planned = arm().plan(plan) == moveit::core::MoveItErrorCode::SUCCESS;
-        if (!planned) {
+        Group::Plan candidate;
+        if (arm().plan(candidate) == moveit::core::MoveItErrorCode::SUCCESS) {
+          if (planned == 0 || fc::ArmMotion::planDuration(candidate) < fc::ArmMotion::planDuration(plan)) {plan = candidate;}
+          ++planned;
+        } else {
           RCLCPP_WARN(node_->get_logger(),
-            "RIGHT PICK REPLAN %d/5: candidate=%d plan rejected", replan + 1, attempt + 1);
+            "RIGHT PICK REPLAN %d/6: candidate=%d plan rejected", replan + 1, attempt + 1);
         }
       }
-      if (!planned) {continue;}
+      if (planned == 0) {continue;}
       double minimum = jointLimitMargin(state, group);
       double wrist = wristMargin(state);
       for (const auto & waypoint : path) {
@@ -1193,6 +1298,7 @@ private:
       RCLCPP_INFO(node_->get_logger(),
         "RIGHT PICK PROBE PASSED: candidate=%d joint margin=%.4f rad joint7 margin=%.4f rad",
         attempt + 1, minimum, wrist);
+      motion_.reportClearance(plan, "RIGHT PICK APPROACH");
       return plan;
     }
     throw std::runtime_error("No collision-checked pickup with sufficient joint margin");
@@ -1210,6 +1316,7 @@ private:
   double inward_ = 1.0;
   std::atomic<bool> monitor_shelf_{false};
   std::unique_ptr<fc::BoxWeld> left_weld_, right_weld_;  // rigid_grasp test mode only
+  Eigen::Vector3d up_face_ = Eigen::Vector3d::UnitZ();  // box-frame face up at the pick
 };
 }  // namespace
 
