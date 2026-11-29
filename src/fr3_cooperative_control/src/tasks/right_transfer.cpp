@@ -1206,6 +1206,7 @@ private:
   // or if none is feasible, the former top-down grasp approached from 12 cm above.
   Group::Plan choosePickup(const Pose & box, Pose & pick, Pose & pre)
   {
+    pickup_box_ = box;
     const auto set = [](Pose & pose, const Eigen::Quaterniond & q) {
         pose.orientation.w = q.w();pose.orientation.x = q.x();
         pose.orientation.y = q.y();pose.orientation.z = q.z();
@@ -1275,8 +1276,10 @@ private:
       if (!arm().setJointValueTarget(joints)) {continue;}
       // As on the left arm: replan the same (nearby) candidate before falling back to a
       // random IK seed, which tends to give low joint margins and long reconfigurations.
-      // As on the left arm: up to 3 plans to the same posture, the shortest is executed.
+      // As on the left arm: up to 3 plans to the same posture, the shortest is executed,
+      // planned around the box inflated by approach_box_padding (restored afterwards).
       Group::Plan plan;int planned = 0;
+      motion_.addBox(pickup_box_, task_.box_size + 2 * task_.approach_box_padding);
       for (int replan = 0; replan < 6 && planned < 3; ++replan) {
         arm().setStartStateToCurrentState();
         Group::Plan candidate;
@@ -1288,6 +1291,7 @@ private:
             "RIGHT PICK REPLAN %d/6: candidate=%d plan rejected", replan + 1, attempt + 1);
         }
       }
+      motion_.addBox(pickup_box_, task_.box_size);
       if (planned == 0) {continue;}
       double minimum = jointLimitMargin(state, group);
       double wrist = wristMargin(state);
@@ -1317,6 +1321,7 @@ private:
   std::atomic<bool> monitor_shelf_{false};
   std::unique_ptr<fc::BoxWeld> left_weld_, right_weld_;  // rigid_grasp test mode only
   Eigen::Vector3d up_face_ = Eigen::Vector3d::UnitZ();  // box-frame face up at the pick
+  Pose pickup_box_;  // box being approached (for the padded approach planning)
 };
 }  // namespace
 

@@ -132,12 +132,22 @@ public:
     const Pose pick = choice.pick;
     const Pose pre = choice.pre;
     // As on the right arm: best of 3 plans to the pre-grasp posture (shortest duration).
+    // As on the right arm: planned around the box inflated by approach_box_padding; the real
+    // box is restored before executing (diagnosis and the final approach use it).
     arm().setJointValueTarget(choice.pre_joints);
-    executePlan(nullptr, [this](const Group::Plan & plan) {
-        motion_.reportClearance(plan, "LEFT PICK APPROACH");  // as on the right arm
-        carrySafe();
-        require(arm().execute(plan) == moveit::core::MoveItErrorCode::SUCCESS, "Execution failed");
-      }, 3);
+    motion_.addBox(initial, task_.box_size + 2 * task_.approach_box_padding);
+    try {
+      executePlan(nullptr, [this, &initial](const Group::Plan & plan) {
+          addBox(initial);
+          motion_.reportClearance(plan, "LEFT PICK APPROACH");
+          carrySafe();
+          require(arm().execute(plan) == moveit::core::MoveItErrorCode::SUCCESS,
+            "Execution failed");
+        }, 3);
+    } catch (...) {
+      addBox(initial);
+      throw;
+    }
     motion_.waitAt(&pre);
     motion_.linear(pick);motion_.waitAt(&pick);
     RCLCPP_INFO(node_->get_logger(), "PICK TARGET SETTLED: closing gripper now");

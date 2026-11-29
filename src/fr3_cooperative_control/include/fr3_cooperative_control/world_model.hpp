@@ -88,6 +88,10 @@ struct TaskConfig
   // posture, hand turned about the vertical only, best of 3 plans by execution time) with the
   // former randomized two-stage search as fallback; "search": that search only.
   std::string shelf_approach = "ik";
+  // Free approach to the box (both arms): plan with the box inflated by this much on every
+  // side, so the route keeps that distance (planned routes passed 2.6-11 mm from it, once
+  // touching it). The short final approach and the diagnosis use the real box.
+  double approach_box_padding = 0.025;
   // Gazebo collision name of the target board ("" = "<shelf>_level_<level>_collision").
   std::string target_support_collision;
 

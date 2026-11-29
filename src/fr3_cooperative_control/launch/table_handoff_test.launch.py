@@ -239,6 +239,9 @@ def generate_launch_description():
                                           'the hand-off) or the former randomized search'),
         DeclareLaunchArgument('carry_linear_velocity', default_value='0.30',
                               description='Holding the box: max hand speed (m/s)'),
+        DeclareLaunchArgument('approach_box_padding', default_value='0.025',
+                              description='Free approach to the box: planned around the box '
+                                          'inflated by this much per side (m)'),
         DeclareLaunchArgument('verify', default_value='fast', choices=['full', 'fast'],
                               description='fast (default): hold/observation windows x0.2; full: original lengths'),
         DeclareLaunchArgument('rigid_grasp', default_value='false', choices=['true', 'false'],
@@ -247,7 +250,26 @@ def generate_launch_description():
     ])
 
 
+def refuse_running_simulation():
+    """Stop at once if a Gazebo server or move_group from an earlier run is still alive.
+
+    Gazebo servers sometimes survive their launch (orphaned). A second simulation then shares
+    the world name and every ROS topic with it and the new run hangs (controller manager
+    unavailable, two boxes, mixed commands)."""
+    import subprocess  # noqa: PLC0415
+    leftovers = []
+    for pattern in ('gz sim', 'moveit_ros_move_group/move_group'):
+        out = subprocess.run(['pgrep', '-af', pattern], capture_output=True, text=True).stdout
+        leftovers += [line for line in out.splitlines() if line.strip()]
+    if leftovers:
+        pids = ' '.join(line.split()[0] for line in leftovers)
+        raise RuntimeError(
+            'Another simulation is still running - close it first:  kill -9 ' + pids + '\n  ' +
+            '\n  '.join(line[:120] for line in leftovers))
+
+
 def setup(context):
+    refuse_running_simulation()
     shelf_y = LaunchConfiguration('shelf2_y').perform(context)
     bringup = get_package_share_directory('franka_gazebo_bringup')
     moveit, robot, parameters = moveit_setup(shelf_y)
@@ -278,6 +300,7 @@ def setup(context):
         'table_transfer': LaunchConfiguration('table_transfer').perform(context),
         'keep_up_face': LaunchConfiguration('keep_up_face').perform(context) == 'true',
         'shelf_approach': LaunchConfiguration('shelf_approach').perform(context),
+        'approach_box_padding': float(LaunchConfiguration('approach_box_padding').perform(context)),
     }
     single_process = LaunchConfiguration('single_process').perform(context) == 'true'
     compartment_mode = LaunchConfiguration('world_layout').perform(context) == 'compartment'
