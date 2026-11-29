@@ -57,6 +57,9 @@ struct TaskConfig
   double target_dx = 0.0;    // same for the target cell
   double handoff_x = 0.0;    // box centre on the table, world frame
   double handoff_y = 0.05;
+  // Hand-off pedestal on the table (0 = none): the box rests on its top, so both arms can use
+  // side grasps there (the hand hangs beside the pedestal instead of hitting the tabletop).
+  double pedestal_height = 0.0, pedestal_size = 0.06;
   double cell_inset = 0.03;  // box centre behind the board's front edge
   double box_size = 0.04;
   double gazebo_z_offset = 0.05;  // Gazebo world z minus MoveIt world z
@@ -73,7 +76,9 @@ struct TaskConfig
   double free_velocity = 0.7, free_acceleration = 0.40;  // 1.0 overshot joint4's limit
   double carry_velocity = 0.30, carry_acceleration = 0.10;
   double carry_angular_velocity = 0.8;  // rad/s TCP turn-rate cap while holding the box
-  std::string table_transfer = "topdown";  // "topdown": turn during the transfer; "side"
+  // Table hand-off grasp: "pitched" (20 deg pitched-down side grasp kept from shelf to table
+  // and table to shelf: no roll), "topdown" (turn during the transfer), "side" (former).
+  std::string table_transfer = "pitched";
   // Gazebo collision name of the target board ("" = "<shelf>_level_<level>_collision").
   std::string target_support_collision;
 

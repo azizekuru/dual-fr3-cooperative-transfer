@@ -175,35 +175,44 @@ public:
     // during the collision-checked transfer; preserve the measured grasp transform.
     const fc::Cell handoff = world_->handoffCell();
     Eigen::Vector3d desired_center(handoff.center.x(), handoff.center.y(), handoff.surface + 0.20);
-    // Top-down (default): arrive above the table with the box already turned 90 degrees about
-    // world X (fingers above it), so the approach is a pure vertical descent. The turn - and
-    // the wrist reconfiguration it needs - happens during the long transfer instead of next to
-    // the tabletop. Side: the former target (side grasp above the table, turn in the approach).
-    auto transfer_target = [&](bool topdown, int yaw_half_turns = 0, double height = 0.20) {
+    // Arrival above the table, chosen so that the approach is a pure vertical descent:
+    // - pitched (default): the 20 deg pitched-down side grasp taken at the shelf is kept; the
+    //   box stays level and only turns about the vertical (no roll about the finger axis).
+    //   The hand may face any of the four horizontal directions.
+    // - topdown: box turned 90 deg about world X (fingers above it) during the transfer.
+    // - side: the former target (side grasp, the 90 deg turn happens in the approach).
+    // A level (0 deg) grasp cannot be placed from the side on the bare table, so pitched falls
+    // back to topdown. pedestal: any side grasp is kept (only turned about the vertical) and
+    // placed on the pedestal, the hand hanging beside it.
+    std::string mode = task_.table_transfer;
+    if (mode == "pitched" && std::abs(choice.pitch_deg - 20.0) > 1e-6) {mode = "topdown";}
+    auto transfer_target = [&](const std::string & kind, int variant = 0, double height = 0.20) {
         const Eigen::Vector3d center(desired_center.x(), desired_center.y(),
           handoff.surface + height);
         Pose table = clear;
         table.orientation.x = -0.5;table.orientation.y = -0.5;
         table.orientation.z = -0.5;table.orientation.w = 0.5;
-        if (topdown) {
+        Eigen::Quaterniond hand = rotation(table);
+        if (kind == "topdown") {
           const double half = std::sqrt(0.5);
-          // Box turned 90 deg about world X (fingers above it); optionally also 180 deg about
-          // world Z - the same resting cube, reached with the other wrist configuration.
-          const Eigen::Quaterniond yaw(Eigen::AngleAxisd(M_PI * yaw_half_turns,
+          // Box turned 90 deg about world X; variant 1 also 180 deg about world Z (the same
+          // resting cube, reached with the other wrist configuration).
+          const Eigen::Quaterniond yaw(Eigen::AngleAxisd(M_PI * variant, Eigen::Vector3d::UnitZ()));
+          hand = yaw * Eigen::Quaterniond(half, half, 0, 0) * reference_angle.inverse();
+        } else if (kind == "pitched" || kind == "pedestal") {
+          // The grasp hand turned by variant x 90 deg about the vertical only: the box keeps
+          // the face that is up now (levelling a "nominal" hand flipped it - 20 deg pitched up).
+          const Eigen::Quaterniond yaw(Eigen::AngleAxisd(M_PI / 2 * variant,
             Eigen::Vector3d::UnitZ()));
-          const Eigen::Quaterniond hand =
-            yaw * Eigen::Quaterniond(half, half, 0, 0) * reference_angle.inverse();
-          table.orientation.w = hand.w();table.orientation.x = hand.x();
-          table.orientation.y = hand.y();table.orientation.z = hand.z();
+          hand = yaw * rotation(clear);
         } else if (choice.pitch_deg != 0) {
           // Pitched grasp: keep the carried box level above the table (nearest axis-aligned
           // orientation of the box under the nominal transfer hand orientation).
-          const Eigen::Quaterniond level =
-            fc::nearestCubeRotation(rotation(table) * reference_angle);
-          const Eigen::Quaterniond hand = level * reference_angle.inverse();
-          table.orientation.w = hand.w();table.orientation.x = hand.x();
-          table.orientation.y = hand.y();table.orientation.z = hand.z();
+          hand = fc::nearestCubeRotation(rotation(table) * reference_angle) *
+            reference_angle.inverse();
         }
+        table.orientation.w = hand.w();table.orientation.x = hand.x();
+        table.orientation.y = hand.y();table.orientation.z = hand.z();
         const Eigen::Vector3d target = center - rotation(table) * reference;
         table.position.x = target.x();table.position.y = target.y();table.position.z = target.z();
         return table;
@@ -217,50 +226,51 @@ public:
         return fc::ArmMotion::planDuration(plan) *
                motion_.angularStretch(plan.trajectory, task_.carry_angular_velocity);
       };
-    const bool topdown = task_.table_transfer == "topdown";
-    Pose table = transfer_target(topdown);
+    Pose table = transfer_target("side");
     bool executed = false;
     const auto run = [this, &reference, &reference_angle, &executed](const Group::Plan & plan) {
         executed = true;
         executeMonitored(plan.trajectory, "TABLE TRANSFER", reference, reference_angle);
       };
-    RCLCPP_INFO(node_->get_logger(), "TABLE TRANSFER START (%s): box target=(%.3f, %.3f, %.3f)",
-      topdown ? "top-down" : "side", desired_center.x(), desired_center.y(), desired_center.z());
-    // Top-down: solve IK first (closest valid posture to the current one = least wrist
-    // reconfiguration) and plan to those joints. A pose target let OMPL time out 10 x 10 s
-    // when no valid goal posture was sampled.
-    std::vector<double> goal_joints;bool use_topdown = false;
-    if (topdown) {
-      // Highest reachable arrival height first (20, 15, then 10 cm = the pre-place height,
-      // which the approach always reached); both wrist variants at each height.
+    RCLCPP_INFO(node_->get_logger(),
+      "TABLE TRANSFER START (%s, grasp pitch %.0f deg): box target=(%.3f, %.3f)", mode.c_str(),
+      choice.pitch_deg, desired_center.x(), desired_center.y());
+    // IK first (closest valid posture to the current one = least wrist reconfiguration),
+    // then plan to those joints. A pose target let OMPL time out 10 x 10 s when no valid goal
+    // posture existed. Highest reachable arrival height first (20, 15, 10 cm).
+    std::vector<double> goal_joints;bool use_ik = false;
+    if (mode != "side") {
+      const int variants = mode == "topdown" ? 2 : 4;
       for (const double height : {0.20, 0.15, 0.10}) {
         double best_change = 1e9;
-        for (int yaw = 0; yaw < 2; ++yaw) {
-          const Pose candidate = transfer_target(true, yaw, height);std::vector<double> joints;
-          double change = 0;
-          if (closestTransferIk(candidate, joints, change, yaw, height) && change < best_change) {
-            best_change = change;goal_joints = joints;table = candidate;use_topdown = true;
+        for (int variant = 0; variant < variants; ++variant) {
+          const Pose candidate = transfer_target(mode, variant, height);
+          std::vector<double> joints;double change = 0;
+          if (closestTransferIk(candidate, joints, change, mode, variant, height) &&
+            change < best_change)
+          {
+            best_change = change;goal_joints = joints;table = candidate;use_ik = true;
           }
         }
-        if (use_topdown) {desired_center.z() = handoff.surface + height;break;}
+        if (use_ik) {desired_center.z() = handoff.surface + height;break;}
+      }
+      if (!use_ik) {
+        RCLCPP_WARN(node_->get_logger(),
+          "TABLE TRANSFER %s: no valid posture; falling back to the side target", mode.c_str());
       }
     }
-    if (!use_topdown && topdown) {
-      RCLCPP_WARN(node_->get_logger(),
-        "TABLE TRANSFER TOP-DOWN: no valid posture; falling back to the side target");
-      table = transfer_target(false);
-    }
     try {
-      if (use_topdown) {arm().setJointValueTarget(goal_joints);} else {arm().setPoseTarget(table);}
+      if (use_ik) {arm().setJointValueTarget(goal_joints);} else {arm().setPoseTarget(table);}
       executePlan(clear_of_table, run, 3, effective);  // best of 3 accepted routes
     } catch (const std::exception & error) {
       arm().clearPoseTargets();
-      if (executed || !use_topdown) {throw;}
-      // Nothing moved: no accepted top-down route. Use the former side target.
+      if (executed || !use_ik) {throw;}
+      // Nothing moved: no accepted route to the IK target. Use the former side target.
       RCLCPP_WARN(node_->get_logger(),
-        "TABLE TRANSFER TOP-DOWN NOT PLANNED (%s); falling back to the side target", error.what());
+        "TABLE TRANSFER %s NOT PLANNED (%s); falling back to the side target", mode.c_str(),
+        error.what());
       desired_center.z() = handoff.surface + 0.20;  // the side target's arrival height
-      table = transfer_target(false);
+      table = transfer_target("side");
       arm().setPoseTarget(table);
       executePlan(clear_of_table, run, 3, effective);
     }
@@ -397,7 +407,7 @@ private:
   // collision check including the held box and the planning joint margin; returns the valid
   // posture closest to the current joints (largest single-joint change minimised).
   bool closestTransferIk(const Pose & target_pose, std::vector<double> & best,
-    double & best_change, int variant, double height)
+    double & best_change, const std::string & mode, int variant, double height)
   {
     constexpr double kPlanMargin = 0.07;
     planning_scene::PlanningScene scene(arm().getRobotModel());
@@ -445,9 +455,9 @@ private:
       if (change < best_change) {best_change = change;best = joints;}
     }
     RCLCPP_INFO(node_->get_logger(),
-      "TABLE TRANSFER TOP-DOWN IK (%.0f cm, yaw %d deg): %d valid (<= 16 seeds), closest max "
+      "TABLE TRANSFER IK (%s, %.0f cm, variant %d): %d valid (<= 16 seeds), closest max "
       "joint change %.2f rad; invalid IK solutions: %d (margin < %.2f: %d, colliding: %d)",
-      height * 100, 180 * variant, solutions, solutions ? best_change : 0.0, raw, kPlanMargin,
+      mode.c_str(), height * 100, variant, solutions, solutions ? best_change : 0.0, raw, kPlanMargin,
       margin_fail, collision_fail);
     return solutions > 0;
   }
@@ -670,9 +680,11 @@ private:
     const double half = std::sqrt(0.5);
     // Hand already pointing down (top-down transfer): keep the box as it is (nearest resting
     // orientation), so the approach is a pure descent. Otherwise the former 90 deg turn.
-    const bool hand_down =
-      (rotation(tcp_pose) * Eigen::Vector3d::UnitZ()).dot(-Eigen::Vector3d::UnitZ()) > 0.9;
-    const Eigen::Quaterniond desired_box = hand_down ?
+    const double hand_down_dot =
+      (rotation(tcp_pose) * Eigen::Vector3d::UnitZ()).dot(-Eigen::Vector3d::UnitZ());
+    // Top-down or pitched-down side hand (>= ~10 deg): placed as it is, no 90 deg turn.
+    const bool keep = task_.table_transfer == "pedestal" || hand_down_dot > 0.17;
+    const Eigen::Quaterniond desired_box = keep ?
       fc::nearestCubeRotation(rotation(box)) : Eigen::Quaterniond(half, half, 0, 0);
     const Eigen::Quaterniond aligned = desired_box * relative_angle.inverse();
     goal = tcp_pose;
@@ -689,7 +701,7 @@ private:
     Pose descent = goal;
     descent.position.z += rest_z - pre_center.z();
     arm().setGoalJointTolerance(0.00005);
-    const bool at_preplace = !alternate && hand_down &&
+    const bool at_preplace = !alternate && keep &&
       (point(tcp_pose) - point(goal)).norm() < 0.003 &&
       rotation(tcp_pose).angularDistance(rotation(goal)) < 0.01;
     if (at_preplace) {
@@ -841,8 +853,17 @@ private:
     RCLCPP_INFO(node_->get_logger(), "BEFORE RETREAT: release_slip=%.3f mm box=(%.5f, %.5f, %.5f)",
       release_slip * 1000, open_box.position.x, open_box.position.y, open_box.position.z);
     addBox(open_box);
-    goal = arm().getCurrentPose(tcp()).pose;goal.position.y -= 0.12;
-    RCLCPP_INFO(node_->get_logger(), "PLACE RETREAT: 120 mm horizontally, no ready return");
+    goal = arm().getCurrentPose(tcp()).pose;
+    {
+      // Top-down hand: slide out along -y (fingers straddle the box in x). Side hand: back
+      // out against its horizontal approach direction.
+      Eigen::Vector3d approach = rotation(goal) * Eigen::Vector3d::UnitZ();approach.z() = 0;
+      const Eigen::Vector3d out = approach.norm() > 0.3 ?
+        Eigen::Vector3d(-approach.normalized()) : Eigen::Vector3d(0, -1, 0);
+      goal.position.x += 0.12 * out.x();goal.position.y += 0.12 * out.y();
+      RCLCPP_INFO(node_->get_logger(),
+        "PLACE RETREAT: 120 mm horizontally along (%.2f, %.2f), no ready return", out.x(), out.y());
+    }
     motion_.linear(goal, 0.10);motion_.waitAt(&goal);  // gripper open, box released
     const auto start = node_->now();const auto wall = Wall::now();
     double max_slip = release_slip;
@@ -904,8 +925,22 @@ private:
     const auto valid = motion_.collisionCheck(scene, kPlanMargin);
     std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<double> perturb(-0.3, 0.3);
+    // Pitched hand-off: the 20 deg grasp first (it is placed on the table without a roll),
+    // otherwise the former preference (longer retreat, then smaller pitch).
+    // Pedestal hand-off: the level (0 deg) side grasp first - placed on the pedestal as it is.
+    const bool pitched = task_.table_transfer == "pitched";
+    const bool on_pedestal = task_.table_transfer == "pedestal";
+    const std::vector<double> pitches = pitched ? std::vector<double>{20.0} :
+      on_pedestal ? std::vector<double>{0.0} : std::vector<double>{0.0, 20.0, 35.0};
+    const std::vector<double> others = pitched ? std::vector<double>{0.0, 35.0} :
+      std::vector<double>{20.0, 35.0};
+    for (const bool any_pitch : {false, true}) {
+    if (any_pitch && pitches.size() == 3) {break;}
+    if (any_pitch) {
+      RCLCPP_WARN(node_->get_logger(), "PICK GRASP: preferred pitch not feasible; trying others");
+    }
     for (const double retreat : {0.12, 0.08, 0.06}) {
-      for (const double pitch : {0.0, 20.0, 35.0}) {
+      for (const double pitch : any_pitch ? others : pitches) {
         const double a = pitch * M_PI / 180.0;
         const Eigen::Quaterniond q = fc::handFrame(
           std::cos(a) * in + std::sin(a) * down, Eigen::Vector3d::UnitX());
@@ -949,6 +984,7 @@ private:
           pitch, retreat * 1000, stage);
       }
     }
+    }  // any_pitch
     throw std::runtime_error("No pick grasp with a collision-checked approach, lift and retreat");
   }
   // With the box attached at the grasp, lift 8 cm and retreat `retreat` away from the shelf.

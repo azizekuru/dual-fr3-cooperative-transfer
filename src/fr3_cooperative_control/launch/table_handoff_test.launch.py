@@ -17,6 +17,8 @@ from launch_ros.actions import Node
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from fr3_moveit_params import moveit_setup  # noqa: E402  (shared helper next to this file)
 import compartment_layout as compartment  # noqa: E402  (eight-cell shelves)
+import pedestal  # noqa: E402  (hand-off pedestal)
+import workcell_layout  # noqa: E402  (cell layout variants)
 
 # Task geometry shared with the C++ nodes (see include/fr3_cooperative_control/world_model.hpp).
 # Shelf, board and table positions come from the robot description, never from constants here.
@@ -81,10 +83,11 @@ def shelf_cell(robot, shelf, level, dx=0.0):
     return (center[0] + dx, front + inward * CELL_INSET, center[2] + size[2] / 2 + BOX_SIZE / 2)
 
 
-def handoff_cell(robot):
-    """Resting box centre at the table hand-off point (MoveIt world frame)."""
+def handoff_cell(robot, task):
+    """Resting box centre at the hand-off point, on the pedestal if any (MoveIt world frame)."""
     center, size = max(_link_boxes(robot, 'table_link'), key=lambda b: b[1][0] * b[1][1])
-    return (HANDOFF_XY[0], HANDOFF_XY[1], center[2] + size[2] / 2 + BOX_SIZE / 2)
+    return (task['handoff_x'], task['handoff_y'],
+            center[2] + size[2] / 2 + task.get('pedestal_height', 0.0) + BOX_SIZE / 2)
 
 
 DEFAULT_FINGER_EFFORT = 100.0  # N per finger, franka_hand.xacro joint limit
@@ -110,7 +113,8 @@ def gazebo_robot_xml(bringup, shelf_y, rigid_grasp, finger_effort):
     return ET.tostring(root, encoding='unicode')
 
 
-def compartment_scene(context, bringup, moveit, task, left_placed, shelf_y, finger_effort):
+def compartment_scene(context, bringup, moveit, task, left_placed, shelf_y, finger_effort,
+                      cell=None):
     """Eight-cell shelves: patch the task cells, MoveIt model, Gazebo robot and world.
 
     Shelf 1 starts full (the source cell holds target_box, the other seven hold neighbour
@@ -120,7 +124,9 @@ def compartment_scene(context, bringup, moveit, task, left_placed, shelf_y, fing
     cfg = compartment.load_config(share)
     if abs(cfg['cube_side'] - BOX_SIZE) > 1e-9 or abs(cfg['object_front_inset'] - CELL_INSET) > 1e-9:
         raise ValueError('compartment_shelves.json must match BOX_SIZE and CELL_INSET')
-    if abs(cfg['shelves'][1]['y'] - float(shelf_y)) > 1e-9:
+    if cell is not None:
+        cfg = workcell_layout.shelf_config(cfg, cell)  # shelves moved; shelf2_y unused
+    elif abs(cfg['shelves'][1]['y'] - float(shelf_y)) > 1e-9:
         raise ValueError(f"compartment layout needs shelf2_y:={cfg['shelves'][1]['y']}")
     row = lambda name: int(LaunchConfiguration(name).perform(context))
     source = compartment.cell(cfg, 1, row('source_row'), row('source_col'))
@@ -135,9 +141,18 @@ def compartment_scene(context, bringup, moveit, task, left_placed, shelf_y, fing
                 if c['shelf'] in cfg['initially_occupied_shelves'] and c != source]
     if not left_placed:  # table-only test: the box starts on the table, shelf 1 stays full
         occupied.append(source)
+    # U cell: arms on stands side by side, table resized, hand-off pedestal (MoveIt + Gazebo).
+    def layout_robot(description):
+        if cell is not None:
+            description = workcell_layout.apply_robot_and_table(description, cell)
+        return pedestal.add_pedestal(description, task['handoff_x'], task['handoff_y'],
+                                     task['pedestal_height'], task['pedestal_size'])
+    if cell is not None:
+        moveit.robot_description_semantic['robot_description_semantic'] = workcell_layout.srdf(
+            moveit.robot_description_semantic['robot_description_semantic'], cell)
     # MoveIt model: compartment racks, neighbour cubes as fixed links, checked rack contacts.
     description = compartment.prototype_description(
-        moveit.robot_description['robot_description'], cfg)
+        layout_robot(moveit.robot_description['robot_description']), cfg)
     description = compartment.add_planning_neighbours(description, cfg, occupied)
     moveit.robot_description['robot_description'] = description
     moveit.robot_description_semantic['robot_description_semantic'] = \
@@ -145,7 +160,8 @@ def compartment_scene(context, bringup, moveit, task, left_placed, shelf_y, fing
             moveit.robot_description_semantic['robot_description_semantic']), occupied)
     # Gazebo: same racks, target-shelf contact sensor, physical neighbour cubes.
     directory = tempfile.mkdtemp(prefix='fr3_compartment_')
-    gazebo_robot = gazebo_robot_xml(bringup, shelf_y, task['rigid_grasp'], finger_effort)
+    gazebo_robot = layout_robot(
+        gazebo_robot_xml(bringup, shelf_y, task['rigid_grasp'], finger_effort))
     robot_file = compartment.physical_description(gazebo_robot, cfg, directory,
                                                   COMPARTMENT_CONTACTS)
     world = ET.parse(os.path.join(bringup, 'worlds', 'placement.sdf')).getroot()
@@ -202,10 +218,19 @@ def generate_launch_description():
                               description='Holding the box: acceleration (box pivots above ~0.2)'),
         DeclareLaunchArgument('carry_angular_velocity', default_value='0.8',
                               description='Holding the box: max hand turn rate (rad/s)'),
-        DeclareLaunchArgument('table_transfer', default_value='topdown',
-                              choices=['topdown', 'side'],
-                              description='Left arm: arrive above the table top-down (turn during '
-                                          'the transfer) or side (turn next to the table)'),
+        DeclareLaunchArgument('layout', default_value='u_cell', choices=['current', 'u_cell'],
+                              description='compartment world: u_cell = shelves facing each '
+                                          'other, table between, arms side by side on stands'),
+        *[DeclareLaunchArgument(k, default_value=str(v)) for k, v in
+          workcell_layout.U_CELL.items()],
+        DeclareLaunchArgument('pedestal_height', default_value='-1',
+                              description='Hand-off pedestal height (m); -1: 0.08 in u_cell'),
+        DeclareLaunchArgument('pedestal_size', default_value='0.06'),
+        DeclareLaunchArgument('table_transfer', default_value='auto',
+                              choices=['auto', 'pedestal', 'pitched', 'topdown', 'side'],
+                              description='Table hand-off: pitched (20 deg side grasp kept by both '
+                                          'arms, no roll), topdown (turn during the transfer) or '
+                                          'side (turn next to the table)'),
         DeclareLaunchArgument('verify', default_value='fast', choices=['full', 'fast'],
                               description='fast (default): hold/observation windows x0.2; full: original lengths'),
         DeclareLaunchArgument('rigid_grasp', default_value='false', choices=['true', 'false'],
@@ -245,6 +270,16 @@ def setup(context):
     }
     single_process = LaunchConfiguration('single_process').perform(context) == 'true'
     compartment_mode = LaunchConfiguration('world_layout').perform(context) == 'compartment'
+    # U cell (compartment world only): layout values from the launch arguments.
+    cell = None
+    if compartment_mode and LaunchConfiguration('layout').perform(context) == 'u_cell':
+        cell = {k: float(LaunchConfiguration(k).perform(context)) for k in workcell_layout.U_CELL}
+        task.update({'handoff_x': cell['handoff_x'], 'handoff_y': cell['handoff_y']})
+    height = float(LaunchConfiguration('pedestal_height').perform(context))
+    task['pedestal_height'] = (0.08 if cell is not None else 0.0) if height < 0 else height
+    task['pedestal_size'] = float(LaunchConfiguration('pedestal_size').perform(context))
+    if task['table_transfer'] == 'auto':
+        task['table_transfer'] = 'pedestal' if task['pedestal_height'] > 0 else 'pitched'
     world = 'placement.sdf'
     robot_file = ''
     shelf_contact_topic = ('/world/empty/model/fr3_duo_gazebo/link/shelf_2_link/sensor/'
@@ -252,7 +287,7 @@ def setup(context):
     finger_effort = float(LaunchConfiguration('finger_effort').perform(context))
     if compartment_mode:
         world, robot_file, robot = compartment_scene(context, bringup, moveit, task, left_placed,
-                                                     shelf_y, finger_effort)
+                                                     shelf_y, finger_effort, cell)
         shelf_contact_topic = COMPARTMENT_CONTACTS
     elif abs(finger_effort - DEFAULT_FINGER_EFFORT) > 1e-9:
         robot_file = os.path.join(tempfile.mkdtemp(prefix='fr3_classic_'), 'robot.urdf')
@@ -262,7 +297,7 @@ def setup(context):
         print(f'[gripper] finger effort limit {finger_effort:.1f} N per finger', flush=True)
     start = (shelf_cell(robot, task['source_shelf'], task['source_level'], task['source_dx'])
              if left_placed
-             else handoff_cell(robot))
+             else handoff_cell(robot, task))
     spawn = [f'{start[0]:.4f}', f'{start[1]:.4f}',
              f'{start[2] + GAZEBO_Z_OFFSET + SPAWN_DROP:.4f}']
     left_task = Node(package='fr3_cooperative_control', executable='single_arm_pick_test',

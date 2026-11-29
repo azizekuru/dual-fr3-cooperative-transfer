@@ -137,11 +137,8 @@ public:
     const auto initial = box_.stable();
     require((point(initial) - point(table_box)).norm() < 0.001, "Box moved while parking arms");
     safe();addBox(initial);
-    Pose pick = initial;const double half = std::sqrt(0.5);
-    pick.orientation.x = half;pick.orientation.y = half;
-    pick.orientation.z = 0;pick.orientation.w = 0;
-    Pose pre = pick;pre.position.z += 0.12;
-    const auto approach = planPickupApproach(pre, pick);
+    Pose pick, pre;
+    const auto approach = choosePickup(initial, pick, pre);
     require(arm().execute(approach) == moveit::core::MoveItErrorCode::SUCCESS,
       "Right pickup approach execution failed");
     motion_.waitAt(&pre, 0.001, 0.01, true);
@@ -409,9 +406,29 @@ private:
                !seating_scene->isStateColliding(*state, names_.group);
       };
     const double half = std::sqrt(0.5);
-    const std::array<Eigen::Quaterniond, 3> nominal = {
-      Eigen::Quaterniond(0.5, -0.5, -0.5, -0.5),
-      Eigen::Quaterniond(0.5, -0.5, 0.5, 0.5), Eigen::Quaterniond(0, half, half, 0)};
+    // First candidate: the current hand turned about the vertical only, until its horizontal
+    // approach points into the shelf - the box keeps its up face (no roll; a pitched side
+    // grasp from the table stays pitched). Then the former nominal hand orientations.
+    std::vector<Eigen::Quaterniond> nominal;
+    {
+      const Eigen::Quaterniond hand(arm().getCurrentPose(tcp()).pose.orientation.w,
+        arm().getCurrentPose(tcp()).pose.orientation.x,
+        arm().getCurrentPose(tcp()).pose.orientation.y,
+        arm().getCurrentPose(tcp()).pose.orientation.z);
+      Eigen::Vector3d approach = hand * Eigen::Vector3d::UnitZ();approach.z() = 0;
+      if (approach.norm() > 0.3) {
+        const double turn = std::atan2(inward_, 0.0) - std::atan2(approach.y(), approach.x());
+        // nearestCubeRotation(nominal * relative_angle) * relative_angle.inverse() below
+        // returns this hand unchanged when the box is level under it.
+        nominal.push_back(Eigen::Quaterniond(Eigen::AngleAxisd(turn, Eigen::Vector3d::UnitZ())) *
+          hand);
+      }
+    }
+    for (const auto & q : {Eigen::Quaterniond(0.5, -0.5, -0.5, -0.5),
+        Eigen::Quaterniond(0.5, -0.5, 0.5, 0.5), Eigen::Quaterniond(0, half, half, 0)})
+    {
+      nominal.push_back(q);
+    }
     // Midpoints in front of the shelf, relative to the target cell (dx, back, up).
     const std::array<Eigen::Vector3d, 6> midpoint_offsets = {
       Eigen::Vector3d(0.0, 0.32, 0.1075), Eigen::Vector3d(0.10, 0.32, 0.1075),
@@ -836,6 +853,14 @@ private:
       "RIGHT SHELF PLACE PASSED: box=(%.5f, %.5f, %.5f) xy_error=%.3f mm release_slip=%.3f mm tilt=%.3f deg",
       box.position.x, box.position.y, box.position.z, xy_error(box) * 1000,
       release_slip * 1000, box_.tilt(box) * 180 / M_PI);
+    // Do not leave the arm in front of the shelf: return to the ready (home) posture.
+    RCLCPP_INFO(node_->get_logger(), "RIGHT RETURN HOME START");
+    contacts_.setCarrying(false);  // released: the box resting in the shelf is expected
+    park(arm());
+    const auto parked_box = box_.fresh();
+    require((point(parked_box) - point(box)).norm() < 0.001,
+      "Shelf box moved while the right arm returned home");
+    RCLCPP_INFO(node_->get_logger(), "RIGHT RETURN HOME PASSED");
   }
 
   void holdAt(
@@ -1075,6 +1100,57 @@ private:
   static constexpr double kExecJointMargin = 0.05;
   // Shelf turn and advance speed scale: 10 % (was 6 %); the box is monitored at 100 Hz.
   static constexpr double kPlanJointMargin = 0.07;
+  // Table pickup grasp. Pitched hand-off: a 20 deg pitched-down side grasp (the box is then
+  // placed in the shelf with the same grasp - no roll about the finger axis); approached
+  // horizontally from 12 cm. Directions in the order of the offline map's margins. Otherwise,
+  // or if none is feasible, the former top-down grasp approached from 12 cm above.
+  Group::Plan choosePickup(const Pose & box, Pose & pick, Pose & pre)
+  {
+    const auto set = [](Pose & pose, const Eigen::Quaterniond & q) {
+        pose.orientation.w = q.w();pose.orientation.x = q.x();
+        pose.orientation.y = q.y();pose.orientation.z = q.z();
+      };
+    // Pedestal: level side grasps first (from the robots' side, -x, then the arm's own side),
+    // then 20 deg pitched ones; pitched hand-off: 20 deg only.
+    const bool on_pedestal = task_.table_transfer == "pedestal";
+    std::vector<double> pitches;
+    if (on_pedestal) {pitches = {0.0, 20.0};} else if (task_.table_transfer == "pitched") {pitches = {20.0};}
+    for (const double pitch_deg : pitches) {
+      const double a = pitch_deg * M_PI / 180.0;
+      for (const auto & [name, dir] : on_pedestal ?
+          std::vector<std::pair<const char *, Eigen::Vector3d>>{
+            {"-x", -Eigen::Vector3d::UnitX()}, {"-y", -Eigen::Vector3d::UnitY()},
+            {"+x", Eigen::Vector3d::UnitX()}, {"+y", Eigen::Vector3d::UnitY()}} :
+          std::vector<std::pair<const char *, Eigen::Vector3d>>{
+            {"+x", Eigen::Vector3d::UnitX()}, {"-x", -Eigen::Vector3d::UnitX()},
+            {"-y", -Eigen::Vector3d::UnitY()}, {"+y", Eigen::Vector3d::UnitY()}})
+      {
+        const Eigen::Vector3d approach = std::cos(a) * dir - std::sin(a) * Eigen::Vector3d::UnitZ();
+        pick = box;
+        set(pick, fc::handFrame(approach, Eigen::Vector3d::UnitZ().cross(dir)));
+        pre = pick;pre.position.x -= 0.12 * dir.x();pre.position.y -= 0.12 * dir.y();
+        try {
+          auto plan = planPickupApproach(pre, pick);
+          RCLCPP_INFO(node_->get_logger(),
+            "RIGHT PICK GRASP: side %s, pitched %.0f deg down, 120 mm horizontal approach", name,
+            pitch_deg);
+          return plan;
+        } catch (const std::exception & error) {
+          RCLCPP_WARN(node_->get_logger(), "RIGHT PICK GRASP side %s rejected: %s", name,
+            error.what());
+        }
+      }
+    }
+    if (!pitches.empty()) {
+      RCLCPP_WARN(node_->get_logger(), "RIGHT PICK GRASP: no side grasp; top-down");
+    }
+    pick = box;const double half = std::sqrt(0.5);
+    pick.orientation.x = half;pick.orientation.y = half;
+    pick.orientation.z = 0;pick.orientation.w = 0;
+    pre = pick;pre.position.z += 0.12;
+    return planPickupApproach(pre, pick);
+  }
+
   Group::Plan planPickupApproach(const Pose & pre, const Pose & pick)
   {
     planning_scene::PlanningScene scene(arm().getRobotModel());
