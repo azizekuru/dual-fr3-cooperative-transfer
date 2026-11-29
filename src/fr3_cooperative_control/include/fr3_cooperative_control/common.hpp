@@ -94,6 +94,22 @@ inline int64_t holdNanoseconds(double seconds)
   return static_cast<int64_t>(holdSeconds(seconds) * 1e9);
 }
 
+// "Same face up" rule: the box-frame face normal that points up for a box orientation (snapped
+// to the nearest of the six), and how far that face normal is from world up (rad) for another
+// orientation - e.g. one a planned grasp/hand target would give the carried box.
+inline Eigen::Vector3d upFace(const Eigen::Quaterniond & box)
+{
+  const Eigen::Vector3d up = box.inverse() * Eigen::Vector3d::UnitZ();
+  Eigen::Index i = 0;up.cwiseAbs().maxCoeff(&i);
+  Eigen::Vector3d face = Eigen::Vector3d::Zero();face[i] = up[i] > 0 ? 1.0 : -1.0;
+  return face;
+}
+inline double upFaceError(const Eigen::Quaterniond & box, const Eigen::Vector3d & face)
+{
+  return std::acos(std::clamp((box * face).z(), -1.0, 1.0));
+}
+constexpr double kUpFaceTolerance = 0.0524;  // 3 deg
+
 // Nearest of the 24 axis-aligned cube orientations (a cube may rest on any face).
 inline Eigen::Quaterniond nearestCubeRotation(const Eigen::Quaterniond & current)
 {

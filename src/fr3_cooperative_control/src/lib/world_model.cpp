@@ -74,7 +74,11 @@ TaskConfig TaskConfig::fromParameters(const rclcpp::Node & node)
   node.get_parameter_or("carry_acceleration", c.carry_acceleration, c.carry_acceleration);
   node.get_parameter_or("carry_angular_velocity", c.carry_angular_velocity,
     c.carry_angular_velocity);
+  node.get_parameter_or("carry_linear_velocity", c.carry_linear_velocity,
+    c.carry_linear_velocity);
   node.get_parameter_or("table_transfer", c.table_transfer, c.table_transfer);
+  node.get_parameter_or("keep_up_face", c.keep_up_face, c.keep_up_face);
+  node.get_parameter_or("shelf_approach", c.shelf_approach, c.shelf_approach);
   node.get_parameter_or("target_support_collision", c.target_support_collision,
     c.target_support_collision);
   return c;
