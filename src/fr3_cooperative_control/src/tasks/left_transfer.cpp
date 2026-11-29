@@ -17,7 +17,10 @@
 #include <Eigen/Geometry>
 #include <moveit/planning_scene/planning_scene.hpp>
 #include <moveit/robot_state/cartesian_interpolator.hpp>
+#include <moveit/robot_state/conversions.hpp>
 #include <moveit/robot_state/robot_state.hpp>
+#include <moveit/robot_trajectory/robot_trajectory.hpp>
+#include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
 #include <moveit_msgs/msg/attached_collision_object.hpp>
 #include <moveit_msgs/msg/collision_object.hpp>
 #include <shape_msgs/msg/solid_primitive.hpp>
@@ -74,6 +77,7 @@ public:
     fc::setSpeedScale(task_.speed_scale);
     fc::setVerifyMode(task_.verify);
     contacts_.addSurface("TABLE", "/placement/table_contacts", "", false);
+    contacts_.setGazeboZOffset(task_.gazebo_z_offset);
     if (task_.rigid_grasp) {
       left_weld_ = std::make_unique<fc::BoxWeld>(node_, "left");
       right_weld_ = std::make_unique<fc::BoxWeld>(node_, "right");
@@ -85,7 +89,8 @@ public:
     require(stage == "pick" || stage == "transfer" || stage == "place", "Invalid test stage");
     // Rigid-grasp test mode: Gazebo welds the box to both hands when it spawns.
     if (left_weld_) {left_weld_->release(true);right_weld_->release(true);}
-    const bool ready = fc::waitForControllers(node_, {"arm_1_controller", "left_gripper_controller"},
+    const bool ready = fc::waitForControllers(node_, {"arm_1_controller", "left_gripper_controller",
+        "left_gripper_finger2_controller"},
       90s);
     require(ready && gripper_.waitForServer(30s), "Controllers not ready");
     motion_.connect();
@@ -93,8 +98,8 @@ public:
     arm().setEndEffectorLink(tcp());arm().setPoseReferenceFrame("world");
     arm().setPlanningTime(10);arm().setNumPlanningAttempts(3);
     arm().setGoalPositionTolerance(0.002);arm().setGoalOrientationTolerance(0.01);
-    // Boxless motions only (ready and pregrasp); carry motions set their own lower scales.
-    arm().setMaxVelocityScalingFactor(fc::speed(0.40));arm().setMaxAccelerationScalingFactor(fc::speed(0.40));
+    // Boxless motions only (ready and pregrasp); carry motions set the carry profile.
+    freeSpeed();
     require(arm().startStateMonitor(15), "Robot state unavailable");
     require(motion_.scene().getAttachedObjects({"target_box"}).empty(),
       "Restart simulation: box attached");
@@ -124,7 +129,7 @@ public:
     arm().setJointValueTarget(choice.pre_joints);executePlan();motion_.waitAt(&pre);
     motion_.linear(pick);motion_.waitAt(&pick);
     RCLCPP_INFO(node_->get_logger(), "PICK TARGET SETTLED: closing gripper now");
-    gripper_.command(0.018, true);
+    gripper_.command(fc::kGraspTarget, true);
     if (left_weld_) {left_weld_->attach();}  // test mode: rigid for the transfer motions
     const Pose grasped = box_.stable();
     const Pose grasp_tcp = arm().getCurrentPose(tcp()).pose;
@@ -133,12 +138,13 @@ public:
     const Eigen::Quaterniond reference_angle = rotation(grasp_tcp).inverse() * rotation(grasped);
     addBox(grasped);
     motion_.attachBox();
-    Pose lifted = pick;lifted.position.z += 0.08;
+    const double lift = task_.shelf_lift;
+    Pose lifted = pick;lifted.position.z += lift;
     motion_.linear(lifted);motion_.waitAt(&lifted);
     const auto actual_box = box_.stable();
     const double rise = actual_box.position.z - initial.position.z;
     RCLCPP_INFO(node_->get_logger(), "PHYSICAL LIFT: %.2f mm", rise * 1000);
-    require(std::abs(rise - 0.08) < 0.005, "Physical box did not follow 80 mm lift");
+    require(std::abs(rise - lift) < 0.005, "Physical box did not follow the shelf lift");
     require((point(actual_box).head<2>() - point(initial).head<2>()).norm() < 0.01,
       "Box shifted sideways during lift");
     const auto sim_start = node_->now();const auto wall_start = Wall::now();
@@ -168,39 +174,102 @@ public:
     // The shelf and table face opposite sides of the arm. Change hand orientation
     // during the collision-checked transfer; preserve the measured grasp transform.
     const fc::Cell handoff = world_->handoffCell();
-    Pose table = clear;
-    table.orientation.x = -0.5;table.orientation.y = -0.5;
-    table.orientation.z = -0.5;table.orientation.w = 0.5;
-    if (choice.pitch_deg != 0) {
-      // Pitched grasp: keep the carried box level above the table (nearest axis-aligned
-      // orientation of the box under the nominal transfer hand orientation).
-      const Eigen::Quaterniond level =
-        fc::nearestCubeRotation(rotation(table) * reference_angle);
-      const Eigen::Quaterniond hand = level * reference_angle.inverse();
-      table.orientation.w = hand.w();table.orientation.x = hand.x();
-      table.orientation.y = hand.y();table.orientation.z = hand.z();
-    }
-    const Eigen::Vector3d desired_center(
-      handoff.center.x(), handoff.center.y(), handoff.surface + 0.20);
-    const Eigen::Vector3d target = desired_center - rotation(table) * reference;
-    table.position.x = target.x();table.position.y = target.y();table.position.z = target.z();
-    arm().setMaxVelocityScalingFactor(fc::speed(0.10));arm().setMaxAccelerationScalingFactor(fc::speed(0.10));
-    RCLCPP_INFO(node_->get_logger(), "TABLE TRANSFER START: box target=(%.3f, %.3f, %.3f)",
-      desired_center.x(), desired_center.y(), desired_center.z());
+    Eigen::Vector3d desired_center(handoff.center.x(), handoff.center.y(), handoff.surface + 0.20);
+    // Top-down (default): arrive above the table with the box already turned 90 degrees about
+    // world X (fingers above it), so the approach is a pure vertical descent. The turn - and
+    // the wrist reconfiguration it needs - happens during the long transfer instead of next to
+    // the tabletop. Side: the former target (side grasp above the table, turn in the approach).
+    auto transfer_target = [&](bool topdown, int yaw_half_turns = 0, double height = 0.20) {
+        const Eigen::Vector3d center(desired_center.x(), desired_center.y(),
+          handoff.surface + height);
+        Pose table = clear;
+        table.orientation.x = -0.5;table.orientation.y = -0.5;
+        table.orientation.z = -0.5;table.orientation.w = 0.5;
+        if (topdown) {
+          const double half = std::sqrt(0.5);
+          // Box turned 90 deg about world X (fingers above it); optionally also 180 deg about
+          // world Z - the same resting cube, reached with the other wrist configuration.
+          const Eigen::Quaterniond yaw(Eigen::AngleAxisd(M_PI * yaw_half_turns,
+            Eigen::Vector3d::UnitZ()));
+          const Eigen::Quaterniond hand =
+            yaw * Eigen::Quaterniond(half, half, 0, 0) * reference_angle.inverse();
+          table.orientation.w = hand.w();table.orientation.x = hand.x();
+          table.orientation.y = hand.y();table.orientation.z = hand.z();
+        } else if (choice.pitch_deg != 0) {
+          // Pitched grasp: keep the carried box level above the table (nearest axis-aligned
+          // orientation of the box under the nominal transfer hand orientation).
+          const Eigen::Quaterniond level =
+            fc::nearestCubeRotation(rotation(table) * reference_angle);
+          const Eigen::Quaterniond hand = level * reference_angle.inverse();
+          table.orientation.w = hand.w();table.orientation.x = hand.x();
+          table.orientation.y = hand.y();table.orientation.z = hand.z();
+        }
+        const Eigen::Vector3d target = center - rotation(table) * reference;
+        table.position.x = target.x();table.position.y = target.y();table.position.z = target.z();
+        return table;
+      };
+    carrySpeed();
     const auto clear_of_table = [this, &reference, &reference_angle](const Group::Plan & plan) {
         return carryClearance(plan, reference, reference_angle, "TABLE TRANSFER");
       };
-    arm().setPoseTarget(table);
-    executePlan(clear_of_table, [this, &reference, &reference_angle](const Group::Plan & plan) {
+    // Among accepted routes, the shortest after the turn-rate cap: needless rotation costs time.
+    const auto effective = [this](const Group::Plan & plan) {
+        return fc::ArmMotion::planDuration(plan) *
+               motion_.angularStretch(plan.trajectory, task_.carry_angular_velocity);
+      };
+    const bool topdown = task_.table_transfer == "topdown";
+    Pose table = transfer_target(topdown);
+    bool executed = false;
+    const auto run = [this, &reference, &reference_angle, &executed](const Group::Plan & plan) {
+        executed = true;
         executeMonitored(plan.trajectory, "TABLE TRANSFER", reference, reference_angle);
-      }, 3);  // shortest of 3 accepted routes
+      };
+    RCLCPP_INFO(node_->get_logger(), "TABLE TRANSFER START (%s): box target=(%.3f, %.3f, %.3f)",
+      topdown ? "top-down" : "side", desired_center.x(), desired_center.y(), desired_center.z());
+    // Top-down: solve IK first (closest valid posture to the current one = least wrist
+    // reconfiguration) and plan to those joints. A pose target let OMPL time out 10 x 10 s
+    // when no valid goal posture was sampled.
+    std::vector<double> goal_joints;bool use_topdown = false;
+    if (topdown) {
+      // Highest reachable arrival height first (20, 15, then 10 cm = the pre-place height,
+      // which the approach always reached); both wrist variants at each height.
+      for (const double height : {0.20, 0.15, 0.10}) {
+        double best_change = 1e9;
+        for (int yaw = 0; yaw < 2; ++yaw) {
+          const Pose candidate = transfer_target(true, yaw, height);std::vector<double> joints;
+          double change = 0;
+          if (closestTransferIk(candidate, joints, change, yaw, height) && change < best_change) {
+            best_change = change;goal_joints = joints;table = candidate;use_topdown = true;
+          }
+        }
+        if (use_topdown) {desired_center.z() = handoff.surface + height;break;}
+      }
+    }
+    if (!use_topdown && topdown) {
+      RCLCPP_WARN(node_->get_logger(),
+        "TABLE TRANSFER TOP-DOWN: no valid posture; falling back to the side target");
+      table = transfer_target(false);
+    }
+    try {
+      if (use_topdown) {arm().setJointValueTarget(goal_joints);} else {arm().setPoseTarget(table);}
+      executePlan(clear_of_table, run, 3, effective);  // best of 3 accepted routes
+    } catch (const std::exception & error) {
+      arm().clearPoseTargets();
+      if (executed || !use_topdown) {throw;}
+      // Nothing moved: no accepted top-down route. Use the former side target.
+      RCLCPP_WARN(node_->get_logger(),
+        "TABLE TRANSFER TOP-DOWN NOT PLANNED (%s); falling back to the side target", error.what());
+      desired_center.z() = handoff.surface + 0.20;  // the side target's arrival height
+      table = transfer_target(false);
+      arm().setPoseTarget(table);
+      executePlan(clear_of_table, run, 3, effective);
+    }
     arm().clearPoseTargets();
     motion_.waitAt(&table);
     holdTransferred("ABOVE TABLE", reference, reference_angle, max_drift, max_angle);
     const auto placed = box_.fresh();
     const double center_error = (point(placed) - desired_center).norm();
-    const double normal_z = std::abs((rotation(placed) * Eigen::Vector3d::UnitZ()).z());
-    const double tilt = std::acos(std::clamp(normal_z, 0.0, 1.0));
+    const double tilt = box_.tilt(placed);  // any face may point up (top-down turns the box)
     RCLCPP_INFO(node_->get_logger(), "TABLE BOX: center_error=%.3f mm tilt=%.3f deg",
       center_error * 1000, tilt * 180 / M_PI);
     require(center_error < 0.01 && tilt < 0.0873, "Box not held level at table target");
@@ -229,14 +298,15 @@ private:
     motion_.setBoxCollisions(entries);
   }
   void executePlan(const fc::ArmMotion::Accept & accept = nullptr,
-    const fc::ArmMotion::Run & run = nullptr, int best_of = 1)
+    const fc::ArmMotion::Run & run = nullptr, int best_of = 1,
+    std::function<double(const Group::Plan &)> cost = nullptr)
   {
     // OMPL paths are sometimes rejected by ValidateSolution after dense time
     // parameterization (arm link touching the table). Each attempt takes ~0.1 s,
     // so allow more fresh attempts; collision validation itself is unchanged.
     fc::PlanOptions options;
     options.attempts = 10;options.clamp_start = true;options.log_attempts = true;
-    options.best_of = best_of;
+    options.best_of = best_of;options.cost = std::move(cost);
     motion_.executePlan(options, accept, run);
   }
 
@@ -323,6 +393,181 @@ private:
     throw std::runtime_error("Table contact/level support not verified; refusing gripper open");
   }
 
+  // IK for a carry target: up to 40 seeds (current, near-current, random), full-state
+  // collision check including the held box and the planning joint margin; returns the valid
+  // posture closest to the current joints (largest single-joint change minimised).
+  bool closestTransferIk(const Pose & target_pose, std::vector<double> & best,
+    double & best_change, int variant, double height)
+  {
+    constexpr double kPlanMargin = 0.07;
+    planning_scene::PlanningScene scene(arm().getRobotModel());
+    require(scene.setPlanningSceneMsg(motion_.sceneSnapshot()), "Transfer IK scene import failed");
+    const auto * group = scene.getRobotModel()->getJointModelGroup(names_.group);
+    const auto valid = [&scene](moveit::core::RobotState * s,
+      const moveit::core::JointModelGroup * joints, const double * values) {
+        s->setJointGroupPositions(joints, values);s->update();
+        return fc::ArmMotion::jointLimitMargin(*s, joints) >= kPlanMargin &&
+               !scene.isStateColliding(*s);
+      };
+    Eigen::Isometry3d target = Eigen::Isometry3d::Identity();
+    target.translation() = point(target_pose);
+    target.linear() = rotation(target_pose).toRotationMatrix();
+    std::vector<double> current;
+    scene.getCurrentState().copyJointGroupPositions(group, current);
+    std::mt19937 rng(std::random_device{}());
+    std::uniform_real_distribution<double> perturb(-0.5, 0.5);
+    int solutions = 0, raw = 0, margin_fail = 0, collision_fail = 0;best_change = 1e9;
+    // 16 seeds, stop after 6 valid postures (the search took 29 s with 40 seeds x 4 targets).
+    for (int attempt = 0; attempt < 16 && solutions < 6; ++attempt) {
+      auto state = scene.getCurrentState();
+      if (attempt > 0 && attempt <= 8) {
+        auto near = current;
+        for (auto & q : near) {q += perturb(rng);}
+        state.setJointGroupPositions(group, near);state.enforceBounds(group);
+      } else if (attempt > 8) {
+        state.setToRandomPositions(group);
+      }
+      const auto seed = state;
+      if (!state.setFromIK(group, target, tcp(), 0.05, valid)) {
+        // Diagnosis: why no valid posture from this seed (plain IK, then each check).
+        auto plain = seed;
+        if (plain.setFromIK(group, target, tcp(), 0.05)) {
+          ++raw;plain.update();
+          if (fc::ArmMotion::jointLimitMargin(plain, group) < kPlanMargin) {++margin_fail;}
+          if (scene.isStateColliding(plain)) {++collision_fail;}
+        }
+        continue;
+      }
+      std::vector<double> joints;state.copyJointGroupPositions(group, joints);
+      double change = 0;
+      for (size_t i = 0; i < joints.size(); ++i) {change = std::max(change, std::abs(joints[i] - current[i]));}
+      ++solutions;
+      if (change < best_change) {best_change = change;best = joints;}
+    }
+    RCLCPP_INFO(node_->get_logger(),
+      "TABLE TRANSFER TOP-DOWN IK (%.0f cm, yaw %d deg): %d valid (<= 16 seeds), closest max "
+      "joint change %.2f rad; invalid IK solutions: %d (margin < %.2f: %d, colliding: %d)",
+      height * 100, 180 * variant, solutions, solutions ? best_change : 0.0, raw, kPlanMargin,
+      margin_fail, collision_fail);
+    return solutions > 0;
+  }
+
+  // Cartesian straight-line approach from the current state, validated like the OMPL
+  // candidates: full-state collision check including the held box, joint margin, no IK branch
+  // jump, a feasible final descent and the carry clearance check. Tried as one segment
+  // (descent and top-down alignment together), then as rotate-then-descend and
+  // descend-then-rotate. Returns false (and logs why) to fall back to OMPL.
+  bool straightTableApproach(
+    const planning_scene::PlanningScene & scene, const Eigen::Isometry3d & target,
+    const Pose & descent, const Eigen::Vector3d & relative,
+    const Eigen::Quaterniond & relative_angle, Group::Plan & plan)
+  {
+    constexpr double kMargin = 0.05;
+    const auto * group = scene.getRobotModel()->getJointModelGroup(names_.group);
+    const auto * tcp_link = scene.getRobotModel()->getLinkModel(tcp());
+    // As setClampedStartState() for OMPL: the measured start may sit <= 0.005 rad outside a
+    // planning bound (left joint4 at the above-table pose); clamp it for planning only.
+    auto start = scene.getCurrentState();
+    reportStraightStart(scene, start, group, kMargin);
+    bool clampable = true;
+    for (const auto * joint : group->getActiveJointModels()) {
+      const auto & b = joint->getVariableBounds()[0];
+      const double q = start.getVariablePosition(joint->getFirstVariableIndex());
+      if (b.position_bounded_ && (q < b.min_position_ - 0.005 || q > b.max_position_ + 0.005)) {
+        clampable = false;
+      }
+    }
+    if (!clampable) {
+      RCLCPP_WARN(node_->get_logger(), "TABLE APPROACH STRAIGHT: start too far outside bounds");
+      return false;
+    }
+    start.enforceBounds(group);start.update();
+    // Never below the margin the arm already has (it may start closer than kMargin).
+    const double required = std::min(kMargin, fc::ArmMotion::jointLimitMargin(start, group));
+    const auto valid = [&scene, required](moveit::core::RobotState * s,
+      const moveit::core::JointModelGroup * joints, const double * values) {
+        s->setJointGroupPositions(joints, values);s->update();
+        return s->satisfiesBounds(joints) &&
+               fc::ArmMotion::jointLimitMargin(*s, joints) >= required - 1e-9 &&
+               !scene.isStateColliding(*s);  // full state: includes the attached box
+      };
+    const Eigen::Isometry3d from = start.getGlobalLinkTransform(tcp_link);
+    Eigen::Isometry3d rotated = target;rotated.translation() = from.translation();
+    Eigen::Isometry3d lowered = from;lowered.translation() = target.translation();
+    const std::array<std::pair<const char *, EigenSTL::vector_Isometry3d>, 3> variants{{
+      {"together", {target}}, {"rotate-then-descend", {rotated, target}},
+      {"descend-then-rotate", {lowered, target}}}};
+    for (const auto & [name, waypoints] : variants) {
+      auto state = start;
+      std::vector<moveit::core::RobotStatePtr> path;
+      const double fraction = moveit::core::CartesianInterpolator::computeCartesianPath(
+        &state, group, path, tcp_link, waypoints, true, moveit::core::MaxEEFStep(0.002, 0.02),
+        moveit::core::CartesianPrecision{}, valid, kinematics::KinematicsQueryOptions());
+      const char * stage = "cartesian path";
+      std::vector<moveit::core::RobotStatePtr> down;
+      robot_trajectory::RobotTrajectory trajectory(scene.getRobotModel(), group);
+      trajectory_processing::TimeOptimalTrajectoryGeneration timing(0.001, 0.01, 0.0001);
+      bool ok = fraction >= 0.999 && path.size() >= 2;
+      double jump = 0;
+      if (ok) {
+        stage = "joint jump";jump = fc::ArmMotion::maxJointJump(path, group);ok = jump <= 0.05;
+      }
+      if (ok) {stage = "final descent";ok = motion_.checkedFinePath(scene, *path.back(), descent, down);}
+      if (ok) {
+        stage = "timing";
+        for (const auto & waypoint : path) {trajectory.addSuffixWayPoint(*waypoint, 0.0);}
+        ok = timing.computeTimeStamps(trajectory, task_.carry_velocity, task_.carry_acceleration);
+      }
+      if (ok) {
+        trajectory.getRobotTrajectoryMsg(plan.trajectory);
+        moveit::core::robotStateToRobotStateMsg(start, plan.start_state);
+        stage = "carry clearance";
+        ok = carryClearance(plan, relative, relative_angle, "TABLE APPROACH STRAIGHT", 0.20);
+      }
+      if (!ok) {
+        RCLCPP_WARN(node_->get_logger(),
+          "TABLE APPROACH STRAIGHT %s REJECTED at %s (checked %.0f%%, max jump %.3f rad)", name,
+          stage, 100.0 * fraction, jump);
+        continue;
+      }
+      RCLCPP_INFO(node_->get_logger(),
+        "TABLE APPROACH STRAIGHT SELECTED: %s, %.1f cm, %.0f deg, %.1f s (%zu points)", name,
+        (target.translation() - from.translation()).norm() * 100,
+        Eigen::Quaterniond(from.rotation()).angularDistance(Eigen::Quaterniond(target.rotation())) *
+        180 / M_PI, fc::ArmMotion::planDuration(plan), path.size());
+      return true;
+    }
+    RCLCPP_WARN(node_->get_logger(), "TABLE APPROACH STRAIGHT: no variant; falling back to OMPL");
+    return false;
+  }
+
+  // Why a straight path may fail at its first point: joint margin and full-state contacts.
+  void reportStraightStart(const planning_scene::PlanningScene & scene,
+    const moveit::core::RobotState & start, const moveit::core::JointModelGroup * group,
+    double margin)
+  {
+    std::string worst;double worst_margin = 1e9;
+    for (const auto * joint : group->getActiveJointModels()) {
+      const auto & bounds = joint->getVariableBounds()[0];
+      if (!bounds.position_bounded_) {continue;}
+      const double q = start.getVariablePosition(joint->getFirstVariableIndex());
+      const double m = std::min(q - bounds.min_position_, bounds.max_position_ - q);
+      if (m < worst_margin) {worst_margin = m;worst = joint->getName();}
+    }
+    collision_detection::CollisionRequest request;request.contacts = true;
+    request.max_contacts = 10;request.max_contacts_per_pair = 1;
+    collision_detection::CollisionResult result;
+    scene.checkCollision(request, result, start);
+    std::string pairs;
+    for (const auto & [pair, contacts] : result.contacts) {
+      pairs += " [" + pair.first + " <-> " + pair.second + "]";
+    }
+    RCLCPP_INFO(node_->get_logger(),
+      "TABLE APPROACH STRAIGHT START: closest bound %s %.4f rad (any joint), arm margin "
+      "%.4f rad (required %.2f) colliding=%d%s", worst.c_str(), worst_margin,
+      fc::ArmMotion::jointLimitMargin(start, group), margin, result.collision, pairs.c_str());
+  }
+
   Group::Plan planTableApproach(
     const Pose & preplace, const Pose & descent, bool alternate,
     const Eigen::Vector3d & relative, const Eigen::Quaterniond & relative_angle)
@@ -334,6 +579,15 @@ private:
     Eigen::Isometry3d target = Eigen::Isometry3d::Identity();
     target.translation() = point(preplace);
     target.linear() = rotation(preplace).toRotationMatrix();
+    // Straight first: the approach is a 10 cm descent with the 90 degree top-down alignment.
+    // OMPL (random sampling) turned it into 0.2-2.7 m detours with up to 350 degrees of wrist
+    // rotation, which is what rotated the box in the grasp.
+    if (!alternate) {
+      Group::Plan straight;
+      if (straightTableApproach(scene, target, descent, relative, relative_angle, straight)) {
+        return straight;
+      }
+    }
     // Planning only: if every candidate fails, search once more with fresh random
     // IK seeds before giving up. The arm has not moved, so this is motion-free.
     for (int pass = 0; pass < 2; ++pass) {
@@ -414,7 +668,12 @@ private:
     // A cube can rest on any face. Rotate 90 degrees about world X so the
     // fingers approach from above and the wrist stays clear of the tabletop.
     const double half = std::sqrt(0.5);
-    const Eigen::Quaterniond desired_box(half, half, 0, 0);
+    // Hand already pointing down (top-down transfer): keep the box as it is (nearest resting
+    // orientation), so the approach is a pure descent. Otherwise the former 90 deg turn.
+    const bool hand_down =
+      (rotation(tcp_pose) * Eigen::Vector3d::UnitZ()).dot(-Eigen::Vector3d::UnitZ()) > 0.9;
+    const Eigen::Quaterniond desired_box = hand_down ?
+      fc::nearestCubeRotation(rotation(box)) : Eigen::Quaterniond(half, half, 0, 0);
     const Eigen::Quaterniond aligned = desired_box * relative_angle.inverse();
     goal = tcp_pose;
     goal.orientation.w = aligned.w();goal.orientation.x = aligned.x();
@@ -425,21 +684,33 @@ private:
     RCLCPP_INFO(node_->get_logger(), "PLACE TOP-DOWN ALIGN AND APPROACH: box center z=%.3f",
       pre_center.z());
     arm().setGoalPositionTolerance(0.00015);arm().setGoalOrientationTolerance(0.0005);
-    // Table approach: 10 % (was 5 %); the box is monitored at 100 Hz during the motion.
-    arm().setMaxVelocityScalingFactor(fc::speed(0.10));arm().setMaxAccelerationScalingFactor(fc::speed(0.10));
+    // Table approach: carry profile; the box is monitored at 100 Hz during the motion.
+    carrySpeed();
     Pose descent = goal;
     descent.position.z += rest_z - pre_center.z();
     arm().setGoalJointTolerance(0.00005);
-    const auto approach = planTableApproach(goal, descent, alternate, relative, relative_angle);
-    executeMonitored(approach.trajectory, "TABLE APPROACH", reference, reference_angle);
+    const bool at_preplace = !alternate && hand_down &&
+      (point(tcp_pose) - point(goal)).norm() < 0.003 &&
+      rotation(tcp_pose).angularDistance(rotation(goal)) < 0.01;
+    if (at_preplace) {
+      // Top-down transfer ended at the pre-place pose itself: no approach motion needed.
+      RCLCPP_INFO(node_->get_logger(), "TABLE APPROACH SKIPPED: transfer ended at pre-place");
+      goal = tcp_pose;
+    } else {
+      const auto approach = planTableApproach(goal, descent, alternate, relative, relative_angle);
+      executeMonitored(approach.trajectory, "TABLE APPROACH", reference, reference_angle);
+    }
     motion_.waitAt(&goal, 0.0003, 0.0015);
     // Test mode: seating needs box-table contacts, which Gazebo hides while the box is welded.
     if (left_weld_) {left_weld_->release();}
     {
       // Let the held box stop swinging before judging its tilt (limit unchanged).
-      const double settled_tilt = box_.tilt(box_.stable());
+      const auto settled = box_.stable();
+      const double settled_tilt = box_.tilt(settled);
       RCLCPP_INFO(node_->get_logger(), "PREPLACE TILT: %.3f deg (limit 0.500)",
         settled_tilt * 180 / M_PI);
+      RCLCPP_WARN(node_->get_logger(), "CONTACT DIAG PREPLACE: %s",
+        contacts_.fingerContactSummary(point(settled)).c_str());
       char message[96];
       std::snprintf(message, sizeof(message),
         "Box not parallel enough for descent (tilt=%.3f deg)", settled_tilt * 180 / M_PI);
@@ -482,7 +753,7 @@ private:
     // overclosure before the last 2 mm of seating. Both fingers stay below
     // 20 mm in the command; this does not request a clearance around the cube.
     const auto before_relax = box_.fresh();
-    gripper_.command(0.0198, true);
+    gripper_.command(fc::kSeatRelax, true);
     auto current_box = box_.stable();auto current_tcp = arm().getCurrentPose(tcp()).pose;
     RCLCPP_INFO(node_->get_logger(),
       "SEAT GRIP RELAX: shift=%.3f mm bottom_gap=%.3f mm box=(%.5f, %.5f, %.5f)",
@@ -599,6 +870,17 @@ private:
       xy_error(current_box) * 1000, max_slip * 1000, box_.tilt(current_box) * 180 / M_PI);
   }
 
+  void freeSpeed()
+  {
+    arm().setMaxVelocityScalingFactor(task_.free_velocity);
+    arm().setMaxAccelerationScalingFactor(task_.free_acceleration);
+  }
+  void carrySpeed()
+  {
+    arm().setMaxVelocityScalingFactor(task_.carry_velocity);
+    arm().setMaxAccelerationScalingFactor(task_.carry_acceleration);
+  }
+
   struct PickChoice
   {
     Pose pick, pre;
@@ -698,7 +980,7 @@ private:
     held->processAttachedCollisionObjectMsg(attached);
     held->setCurrentState(state);
     auto start = held->getCurrentState();
-    Eigen::Isometry3d up = grasp;up.translation().z() += 0.08;
+    Eigen::Isometry3d up = grasp;up.translation().z() += task_.shelf_lift;
     Eigen::Isometry3d out = up;out.translation() -= retreat * in;
     const EigenSTL::vector_Isometry3d waypoints = {up, out};
     std::vector<moveit::core::RobotStatePtr> path;
@@ -740,6 +1022,8 @@ private:
     }
     RCLCPP_INFO(node_->get_logger(), "%s HOLD PASSED: drift=%.3f mm angle=%.3f deg", label,
       max_drift * 1000, max_angle * 180 / M_PI);
+    RCLCPP_WARN(node_->get_logger(), "CONTACT DIAG %s HOLD END: %s", label,
+      contacts_.fingerContactSummary(point(box_.fresh())).c_str());
   }
 
   // MoveIt only guarantees zero-distance clearance for the held box. Before executing a
@@ -814,10 +1098,14 @@ private:
   {
     const double table_floor = world_->table().top() + 0.01;
     carrySafe();
+    moveit_msgs::msg::RobotTrajectory limited = trajectory;
+    motion_.limitTcpAngularSpeed(limited, task_.carry_angular_velocity, label);
     auto execution = std::async(std::launch::async,
-        [this, &trajectory]() {return arm().execute(trajectory);});
+        [this, &limited]() {return arm().execute(limited);});
     double min_bottom = std::numeric_limits<double>::infinity();
     double max_drift = 0.0, max_angle = 0.0;int gross = 0;
+    std::string worst;
+    fc::CarryTrace trace(node_, label);
     try {
       while (execution.wait_for(100ms) == std::future_status::timeout) {
         carrySafe();
@@ -825,7 +1113,9 @@ private:
         const auto inverse = rotation(tcp_pose).inverse();
         const double drift = (inverse * (point(box) - point(tcp_pose)) - reference).norm();
         const double angle = reference_angle.angularDistance(inverse * rotation(box));
-        max_drift = std::max(max_drift, drift);max_angle = std::max(max_angle, angle);
+        trace.sample(tcp_pose, drift, angle);
+        max_drift = std::max(max_drift, drift);
+        if (angle > max_angle) {max_angle = angle;worst = contacts_.fingerContactSummary(point(box));}
         if (world_->overTable(point(box), 0.03)) {
           min_bottom = std::min(min_bottom, box_.bottom(box));
           require(box_.bottom(box) > table_floor,
@@ -839,6 +1129,8 @@ private:
       }
     } catch (const std::exception & error) {
       RCLCPP_ERROR(node_->get_logger(), "%s STOP REQUESTED: %s", label, error.what());
+      RCLCPP_WARN(node_->get_logger(), "CONTACT DIAG %s STOP: %s", label,
+        contacts_.fingerContactSummary(point(box_.fresh())).c_str());
       arm().stop();execution.wait();throw;
     }
     require(execution.get() == moveit::core::MoveItErrorCode::SUCCESS,
@@ -847,6 +1139,8 @@ private:
     RCLCPP_INFO(node_->get_logger(),
       "%s MONITOR PASSED: min_box_bottom_over_table=%.4f m max_sampled_drift=%.3f mm "
       "max_sampled_angle=%.3f deg", label, min_bottom, max_drift * 1000, max_angle * 180 / M_PI);
+    RCLCPP_WARN(node_->get_logger(), "CONTACT DIAG %s WORST ANGLE %.2f deg: %s", label,
+      max_angle * 180 / M_PI, worst.c_str());
   }
 
   rclcpp::Node::SharedPtr node_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace fr3_cooperative_control
 {
@@ -28,12 +29,21 @@ void ContactMonitor::onBox(const ros_gz_interfaces::msg::Contacts & msg)
 {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!msg.contacts.empty()) {any_seen_ = true;}
+  std::array<std::vector<Eigen::Vector3d>, 2> points;
+  std::array<double, 2> force{};
   for (const auto & c : msg.contacts) {
     const auto & a = c.collision1.name;const auto & b = c.collision2.name;
     bool finger = false;
     const std::array<std::string, 2> names = {arm_.left_finger, arm_.right_finger};
     for (size_t i = 0; i < 2; ++i) {
-      if (has(a, b, names[i])) {finger = true;fingers_[i] = Wall::now();}
+      if (has(a, b, names[i])) {
+        finger = true;fingers_[i] = Wall::now();
+        for (const auto & p : c.positions) {points[i].emplace_back(p.x, p.y, p.z);}
+        for (const auto & w : c.wrenches) {
+          const auto & f = w.body_1_wrench.force;
+          force[i] += std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
+        }
+      }
     }
     const bool table = has(a, b, "table_top_collision");
     const bool on_support = has(a, b, policy_.support_collision);
@@ -63,6 +73,37 @@ void ContactMonitor::onBox(const ros_gz_interfaces::msg::Contacts & msg)
       unexpected_ = true;
     }
   }
+  for (size_t i = 0; i < 2; ++i) {
+    if (!points[i].empty()) {finger_points_[i] = std::move(points[i]);finger_force_[i] = force[i];}
+  }
+}
+
+std::string ContactMonitor::fingerContactSummary(const Eigen::Vector3d & box_center) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::array<Eigen::Vector3d, 2> centroid;
+  std::string out;
+  for (size_t i = 0; i < 2; ++i) {
+    const auto & p = finger_points_[i];
+    double spread = 0;
+    centroid[i] = Eigen::Vector3d::Zero();
+    for (size_t a = 0; a < p.size(); ++a) {
+      centroid[i] += p[a] / static_cast<double>(p.size());
+      for (size_t b = a + 1; b < p.size(); ++b) {spread = std::max(spread, (p[a] - p[b]).norm());}
+    }
+    char text[96];
+    std::snprintf(text, sizeof(text), "%sF%zu n=%zu spread=%.1f mm force=%.1f N",
+      i ? " | " : "", i + 1, p.size(), spread * 1000, finger_force_[i]);
+    out += text;
+  }
+  if (!finger_points_[0].empty() && !finger_points_[1].empty()) {
+    const Eigen::Vector3d axis = (centroid[1] - centroid[0]).normalized();
+    const Eigen::Vector3d r = box_center + Eigen::Vector3d(0, 0, gazebo_z_offset_) - centroid[0];
+    char text[64];
+    std::snprintf(text, sizeof(text), " | lever=%.2f mm", (r - r.dot(axis) * axis).norm() * 1000);
+    out += text;
+  }
+  return out;
 }
 
 void ContactMonitor::addSurface(const std::string & name, const std::string & topic,

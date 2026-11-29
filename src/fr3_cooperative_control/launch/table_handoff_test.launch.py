@@ -1,6 +1,8 @@
 """Table handoff: validated left placement followed by physical right pickup."""
 import os
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from launch import LaunchDescription
@@ -14,6 +16,7 @@ from launch_ros.actions import Node
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from fr3_moveit_params import moveit_setup  # noqa: E402  (shared helper next to this file)
+import compartment_layout as compartment  # noqa: E402  (eight-cell shelves)
 
 # Task geometry shared with the C++ nodes (see include/fr3_cooperative_control/world_model.hpp).
 # Shelf, board and table positions come from the robot description, never from constants here.
@@ -25,6 +28,9 @@ HANDOFF_XY = (0.0, 0.05)
 LEVELS = ['1', '2', '3', '4']
 SLOTS = ['left', 'center', 'right']
 SLOT_OFFSET = 0.10      # left/right slot: box x offset from the board centre (reachability map)
+ROWS = ['1', '2', '3', '4']  # compartment rows, 1 = top
+COLS = ['1', '2']            # compartment columns, 1 = world -X
+COMPARTMENT_CONTACTS = '/compartment/shelf2_contacts'
 
 
 def slot_dx(slot, inward):
@@ -81,6 +87,77 @@ def handoff_cell(robot):
     return (HANDOFF_XY[0], HANDOFF_XY[1], center[2] + size[2] / 2 + BOX_SIZE / 2)
 
 
+DEFAULT_FINGER_EFFORT = 100.0  # N per finger, franka_hand.xacro joint limit
+
+
+def gazebo_robot_xml(bringup, shelf_y, rigid_grasp, finger_effort):
+    """Gazebo robot description (bringup xacro), finger joint effort limits set to finger_effort.
+
+    gz-sim drives the position-commanded fingers with a velocity servo limited by this effort,
+    so it is the squeeze force on the box.
+    """
+    import xacro  # noqa: PLC0415  (only needed for a generated description)
+    xml = xacro.process_file(
+        os.path.join(bringup, 'urdf', 'fr3_duo.gazebo.urdf.xacro'), mappings={
+            'robot_types': "['fr3v2', 'fr3v2']", 'hand': 'true', 'ee_id': 'franka_hand',
+            'gazebo_effort': 'true', 'shelf2_y': shelf_y,
+            'box_weld': 'true' if rigid_grasp else 'false'}).toxml()
+    root = ET.fromstring(xml)
+    for joint in root.findall('joint'):
+        limit = joint.find('limit')
+        if 'finger_joint' in joint.get('name', '') and limit is not None:
+            limit.set('effort', str(finger_effort))
+    return ET.tostring(root, encoding='unicode')
+
+
+def compartment_scene(context, bringup, moveit, task, left_placed, shelf_y, finger_effort):
+    """Eight-cell shelves: patch the task cells, MoveIt model, Gazebo robot and world.
+
+    Shelf 1 starts full (the source cell holds target_box, the other seven hold neighbour
+    cubes); shelf 2 starts empty. Returns (world file, Gazebo robot file, planning robot xml).
+    """
+    share = get_package_share_directory('fr3_cooperative_control')
+    cfg = compartment.load_config(share)
+    if abs(cfg['cube_side'] - BOX_SIZE) > 1e-9 or abs(cfg['object_front_inset'] - CELL_INSET) > 1e-9:
+        raise ValueError('compartment_shelves.json must match BOX_SIZE and CELL_INSET')
+    if abs(cfg['shelves'][1]['y'] - float(shelf_y)) > 1e-9:
+        raise ValueError(f"compartment layout needs shelf2_y:={cfg['shelves'][1]['y']}")
+    row = lambda name: int(LaunchConfiguration(name).perform(context))
+    source = compartment.cell(cfg, 1, row('source_row'), row('source_col'))
+    target = compartment.cell(cfg, 2, row('target_row'), row('target_col'))
+    target_level = compartment.level_of(cfg, target['row'])
+    task.update({
+        'source_level': compartment.level_of(cfg, source['row']), 'source_dx': source['xyz'][0],
+        'target_level': target_level, 'target_dx': target['xyz'][0],
+        'shelf_lift': float(cfg['lift']),
+        'target_support_collision': compartment.board_collision(2, target_level)})
+    occupied = [c for c in compartment.cell_targets(cfg)
+                if c['shelf'] in cfg['initially_occupied_shelves'] and c != source]
+    if not left_placed:  # table-only test: the box starts on the table, shelf 1 stays full
+        occupied.append(source)
+    # MoveIt model: compartment racks, neighbour cubes as fixed links, checked rack contacts.
+    description = compartment.prototype_description(
+        moveit.robot_description['robot_description'], cfg)
+    description = compartment.add_planning_neighbours(description, cfg, occupied)
+    moveit.robot_description['robot_description'] = description
+    moveit.robot_description_semantic['robot_description_semantic'] = \
+        compartment.allow_static_neighbour_pairs(compartment.prune_shelf_collision_exceptions(
+            moveit.robot_description_semantic['robot_description_semantic']), occupied)
+    # Gazebo: same racks, target-shelf contact sensor, physical neighbour cubes.
+    directory = tempfile.mkdtemp(prefix='fr3_compartment_')
+    gazebo_robot = gazebo_robot_xml(bringup, shelf_y, task['rigid_grasp'], finger_effort)
+    robot_file = compartment.physical_description(gazebo_robot, cfg, directory,
+                                                  COMPARTMENT_CONTACTS)
+    world = ET.parse(os.path.join(bringup, 'worlds', 'placement.sdf')).getroot()
+    for c in occupied:
+        compartment.add_world_cube(world.find('world'), cfg, c, GAZEBO_Z_OFFSET + SPAWN_DROP)
+    world_file = os.path.join(directory, 'world.sdf')
+    ET.ElementTree(world).write(world_file)
+    print(f"[compartment] source shelf 1 r{source['row']}c{source['col']} -> "
+          f"shelf 2 r{target['row']}c{target['col']}; scene in {directory}", flush=True)
+    return world_file, str(robot_file), ET.fromstring(description)
+
+
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('headless', default_value='false'),
@@ -94,6 +171,17 @@ def generate_launch_description():
                               description='shelf_1 board the box starts on (1 = lowest)'),
         DeclareLaunchArgument('target_level', default_value='2', choices=LEVELS,
                               description='shelf_2 board the box is placed on (1 = lowest)'),
+        DeclareLaunchArgument('world_layout', default_value='classic',
+                              choices=['classic', 'compartment'],
+                              description='classic: 4-level shelves; compartment: 4x2 cells'),
+        DeclareLaunchArgument('source_row', default_value='3', choices=ROWS,
+                              description='compartment: shelf 1 source row (1 = top)'),
+        DeclareLaunchArgument('source_col', default_value='1', choices=COLS,
+                              description='compartment: shelf 1 source column (1 = world -X)'),
+        DeclareLaunchArgument('target_row', default_value='3', choices=ROWS,
+                              description='compartment: shelf 2 target row (1 = top)'),
+        DeclareLaunchArgument('target_col', default_value='1', choices=COLS,
+                              description='compartment: shelf 2 target column (1 = world -X)'),
         DeclareLaunchArgument('source_slot', default_value='center', choices=SLOTS,
                               description='shelf_1 slot of the box, seen from the table'),
         DeclareLaunchArgument('target_slot', default_value='center', choices=SLOTS,
@@ -102,8 +190,24 @@ def generate_launch_description():
                               description='Run both arm tasks in one transfer_task process'),
         DeclareLaunchArgument('speed_scale', default_value='1.0',
                               description='Test mode: multiply every motion speed (capped at 1)'),
-        DeclareLaunchArgument('verify', default_value='full', choices=['full', 'fast'],
-                              description='fast: shorter hold/observation windows (x0.2)'),
+        DeclareLaunchArgument('finger_effort', default_value='100.0',
+                              description='Gazebo finger joint effort limit = squeeze force (N)'),
+        DeclareLaunchArgument('free_velocity', default_value='0.7',
+                              description='Box-free planned moves: velocity scaling'),
+        DeclareLaunchArgument('free_acceleration', default_value='0.40',
+                              description='Box-free planned moves: acceleration scaling'),
+        DeclareLaunchArgument('carry_velocity', default_value='0.30',
+                              description='Planned moves holding the box: velocity scaling'),
+        DeclareLaunchArgument('carry_acceleration', default_value='0.10',
+                              description='Holding the box: acceleration (box pivots above ~0.2)'),
+        DeclareLaunchArgument('carry_angular_velocity', default_value='0.8',
+                              description='Holding the box: max hand turn rate (rad/s)'),
+        DeclareLaunchArgument('table_transfer', default_value='topdown',
+                              choices=['topdown', 'side'],
+                              description='Left arm: arrive above the table top-down (turn during '
+                                          'the transfer) or side (turn next to the table)'),
+        DeclareLaunchArgument('verify', default_value='fast', choices=['full', 'fast'],
+                              description='fast (default): hold/observation windows x0.2; full: original lengths'),
         DeclareLaunchArgument('rigid_grasp', default_value='false', choices=['true', 'false'],
                               description='Test mode: weld the box to the hand while grasped'),
         OpaqueFunction(function=setup),
@@ -132,11 +236,31 @@ def setup(context):
         'handoff_x': HANDOFF_XY[0], 'handoff_y': HANDOFF_XY[1],
         'cell_inset': CELL_INSET, 'box_size': BOX_SIZE, 'gazebo_z_offset': GAZEBO_Z_OFFSET,
         'speed_scale': float(LaunchConfiguration('speed_scale').perform(context)),
+        **{name: float(LaunchConfiguration(name).perform(context))
+           for name in ('free_velocity', 'free_acceleration', 'carry_velocity',
+                        'carry_acceleration', 'carry_angular_velocity')},
         'rigid_grasp': LaunchConfiguration('rigid_grasp').perform(context) == 'true',
         'verify': LaunchConfiguration('verify').perform(context),
+        'table_transfer': LaunchConfiguration('table_transfer').perform(context),
     }
     single_process = LaunchConfiguration('single_process').perform(context) == 'true'
-    start = (shelf_cell(robot, task['source_shelf'], task['source_level'], source_dx)
+    compartment_mode = LaunchConfiguration('world_layout').perform(context) == 'compartment'
+    world = 'placement.sdf'
+    robot_file = ''
+    shelf_contact_topic = ('/world/empty/model/fr3_duo_gazebo/link/shelf_2_link/sensor/'
+                           'shelf_contacts/contact')
+    finger_effort = float(LaunchConfiguration('finger_effort').perform(context))
+    if compartment_mode:
+        world, robot_file, robot = compartment_scene(context, bringup, moveit, task, left_placed,
+                                                     shelf_y, finger_effort)
+        shelf_contact_topic = COMPARTMENT_CONTACTS
+    elif abs(finger_effort - DEFAULT_FINGER_EFFORT) > 1e-9:
+        robot_file = os.path.join(tempfile.mkdtemp(prefix='fr3_classic_'), 'robot.urdf')
+        with open(robot_file, 'w') as f:
+            f.write(gazebo_robot_xml(bringup, shelf_y, task['rigid_grasp'], finger_effort))
+    if abs(finger_effort - DEFAULT_FINGER_EFFORT) > 1e-9:
+        print(f'[gripper] finger effort limit {finger_effort:.1f} N per finger', flush=True)
+    start = (shelf_cell(robot, task['source_shelf'], task['source_level'], task['source_dx'])
              if left_placed
              else handoff_cell(robot))
     spawn = [f'{start[0]:.4f}', f'{start[1]:.4f}',
@@ -213,7 +337,8 @@ def setup(context):
             bringup, 'launch', 'gazebo_fr3_duo_example.launch.py')),
             launch_arguments={
                 'rviz': 'false',
-                'world': 'placement.sdf',
+                'world': world,
+                'robot_description_file': robot_file,
                 'shelf2_y': shelf_y,
                 'box_weld': 'true' if task['rigid_grasp'] else 'false',
                 'gz_args': PythonExpression([
@@ -237,14 +362,12 @@ def setup(context):
                  '@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts',
                  '/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/table_contacts/contact'
                  '@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts',
-                 '/world/empty/model/fr3_duo_gazebo/link/shelf_2_link/sensor/'
-                 'shelf_contacts/contact'
-                 '@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts'] + weld_bridge,
+                 shelf_contact_topic + '@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts'] +
+             weld_bridge,
              remappings=[('/model/target_box/pose', '/target_box/pose'),
                          ('/world/empty/model/target_box/link/link/sensor/box_contacts/contact',
                           '/placement/box_contacts'),
                          ('/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/'
                           'table_contacts/contact', '/placement/table_contacts'),
-                         ('/world/empty/model/fr3_duo_gazebo/link/shelf_2_link/sensor/'
-                          'shelf_contacts/contact', '/placement/shelf2_contacts')]),
+                         (shelf_contact_topic, '/placement/shelf2_contacts')]),
     ] + tasks

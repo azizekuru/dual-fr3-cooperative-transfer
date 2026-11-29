@@ -7,9 +7,12 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <cmath>
 
 #include <Eigen/Geometry>
 #include <geometry_msgs/msg/pose.hpp>
+#include <rclcpp/rclcpp.hpp>
 
 namespace fr3_cooperative_control
 {
@@ -39,6 +42,40 @@ inline double & speedScaleStorage()
 }
 inline void setSpeedScale(double value) {speedScaleStorage() = value > 0 ? value : 1.0;}
 inline double speed(double scale) {return std::min(1.0, scale * speedScaleStorage());}
+
+// Diagnosis log of a monitored carry: box-in-hand angle/drift next to the hand's own speed.
+// Angles that track the hand's angular speed and vanish at rest are pose-timing lag; a step
+// that persists after the hand slows down is a real rotation of the box in the grasp.
+class CarryTrace
+{
+public:
+  CarryTrace(rclcpp::Node::SharedPtr node, std::string label)
+  : node_(std::move(node)), label_(std::move(label)), start_(node_->now()) {}
+  void sample(const geometry_msgs::msg::Pose & hand, double drift, double angle)
+  {
+    const auto now = node_->now();
+    const Eigen::Vector3d p(hand.position.x, hand.position.y, hand.position.z);
+    const Eigen::Quaterniond q(hand.orientation.w, hand.orientation.x, hand.orientation.y,
+      hand.orientation.z);
+    double v = 0, w = 0;
+    if (has_last_) {
+      const double dt = (now - last_time_).seconds();
+      if (dt > 1e-4) {v = (p - last_p_).norm() / dt;w = last_q_.angularDistance(q) / dt;}
+    }
+    RCLCPP_INFO(node_->get_logger(),
+      "CARRY TRACE %s t=%.2f angle=%.2f deg drift=%.2f mm hand_v=%.3f m/s hand_w=%.3f rad/s",
+      label_.c_str(), (now - start_).seconds(), angle * 180 / M_PI, drift * 1000, v, w);
+    has_last_ = true;last_time_ = now;last_p_ = p;last_q_ = q;
+  }
+
+private:
+  rclcpp::Node::SharedPtr node_;
+  std::string label_;
+  rclcpp::Time start_, last_time_;
+  bool has_last_ = false;
+  Eigen::Vector3d last_p_ = Eigen::Vector3d::Zero();
+  Eigen::Quaterniond last_q_ = Eigen::Quaterniond::Identity();
+};
 
 // Verification mode (launch argument verify, default "full"). "fast" shortens every hold,
 // support and post-release observation window (no check is removed): x0.2, at least 0.3 s.

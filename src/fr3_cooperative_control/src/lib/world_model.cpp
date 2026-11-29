@@ -65,6 +65,16 @@ TaskConfig TaskConfig::fromParameters(const rclcpp::Node & node)
   node.get_parameter_or("speed_scale", c.speed_scale, c.speed_scale);
   node.get_parameter_or("rigid_grasp", c.rigid_grasp, c.rigid_grasp);
   node.get_parameter_or("verify", c.verify, c.verify);
+  node.get_parameter_or("shelf_lift", c.shelf_lift, c.shelf_lift);
+  node.get_parameter_or("free_velocity", c.free_velocity, c.free_velocity);
+  node.get_parameter_or("free_acceleration", c.free_acceleration, c.free_acceleration);
+  node.get_parameter_or("carry_velocity", c.carry_velocity, c.carry_velocity);
+  node.get_parameter_or("carry_acceleration", c.carry_acceleration, c.carry_acceleration);
+  node.get_parameter_or("carry_angular_velocity", c.carry_angular_velocity,
+    c.carry_angular_velocity);
+  node.get_parameter_or("table_transfer", c.table_transfer, c.table_transfer);
+  node.get_parameter_or("target_support_collision", c.target_support_collision,
+    c.target_support_collision);
   return c;
 }
 

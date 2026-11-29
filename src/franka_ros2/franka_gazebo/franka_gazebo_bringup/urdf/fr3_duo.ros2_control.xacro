@@ -3,6 +3,17 @@
 
   <xacro:include filename="$(find franka_hardware)/ros2_control/franka_ros2_control_macros.xacro"/>
 
+  <xacro:macro name="active_finger2" params="joint_name">
+    <joint name="${joint_name}" mimic="false">
+      <command_interface name="position"/>
+      <state_interface name="position">
+        <param name="initial_value">0.0</param>
+      </state_interface>
+      <state_interface name="velocity"/>
+      <state_interface name="effort"/>
+    </joint>
+  </xacro:macro>
+
   <xacro:macro name="fr3_duo_ros2_control"
     params="robot_types
             arm_prefixes
@@ -40,10 +51,12 @@
           include_effort_command="${include_effort_command}"
           include_finger_joint="${include_finger_joint}"/>
 
-      <!-- Register the URDF mimic joints with gz_ros2_control, without commands. -->
+      <!-- Second fingers: gz-sim does not enforce the URDF mimic (measured 18.0 / 22.0 mm on a
+           40 mm box), so a passive finger2 yields and the box slides toward it. Command it like
+           finger1 through its own gripper controller (mimic="false": not a ros2_control mimic). -->
       <xacro:if value="${include_finger_joint}">
-        <xacro:passive_joint joint_name="${arm1_prefix}_${arm1_type}_finger_joint2"/>
-        <xacro:passive_joint joint_name="${arm2_prefix}_${arm2_type}_finger_joint2"/>
+        <xacro:active_finger2 joint_name="${arm1_prefix}_${arm1_type}_finger_joint2"/>
+        <xacro:active_finger2 joint_name="${arm2_prefix}_${arm2_type}_finger_joint2"/>
       </xacro:if>
     </ros2_control>
 

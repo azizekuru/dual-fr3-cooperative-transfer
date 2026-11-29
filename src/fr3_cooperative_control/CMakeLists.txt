@@ -86,10 +86,15 @@ install(TARGETS dual_arm_coordinator dual_arm_reach_test single_arm_pick_test ri
 install(PROGRAMS scripts/gripper_alignment_check.py scripts/batch_transfer_test.py
   DESTINATION lib/${PROJECT_NAME})
 
-install(DIRECTORY launch
+install(DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
+  # Simulation hold clock (compartment-transfer-baseline): plain C++ unit test.
+  add_executable(simulation_hold_clock_test test/simulation_hold_clock_test.cpp)
+  target_compile_features(simulation_hold_clock_test PRIVATE cxx_std_17)
+  target_include_directories(simulation_hold_clock_test PRIVATE include)
+  add_test(NAME simulation_hold_clock_test COMMAND simulation_hold_clock_test)
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

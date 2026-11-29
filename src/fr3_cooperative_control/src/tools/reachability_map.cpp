@@ -128,6 +128,17 @@ public:
 
   std::vector<Grasp> grasps(const Cell & c) const
   {
+    auto out = graspFamilies(c);
+    if (c.inward != 0) {  // shelf cells: lift by the layout's in-shelf lift
+      for (auto & g : out) {
+        if (g.pre.size() == 1) {g.pre.front() = Eigen::Vector3d(0, 0, world_.task().shelf_lift);}
+      }
+    }
+    return out;
+  }
+
+  std::vector<Grasp> graspFamilies(const Cell & c) const
+  {
     const Eigen::Vector3d ex = Eigen::Vector3d::UnitX(), ey = Eigen::Vector3d::UnitY();
     const Eigen::Vector3d down = -Eigen::Vector3d::UnitZ();
     if (c.inward != 0 && grasp_set_ == "extended") {
