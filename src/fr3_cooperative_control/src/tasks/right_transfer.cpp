@@ -51,7 +51,8 @@ fc::ContactPolicy rightPolicy(const fc::TaskConfig & task)
 {
   fc::ContactPolicy policy;
   // The target board is the only surface the carried box may rest on while seating.
-  policy.support_collision =
+  policy.support_collision = !task.target_support_collision.empty() ?
+    task.target_support_collision :
     task.target_shelf + "_level_" + std::to_string(task.target_level) + "_collision";
   policy.seat_allows_support_only = true;
   policy.log_each_unexpected = true;
@@ -85,6 +86,7 @@ public:
     std::string shelf_topic = "/placement/shelf2_contacts";
     node_->get_parameter_or<std::string>("target_contacts_topic", shelf_topic, shelf_topic);
     contacts_.addSurface("TABLE", "/placement/table_contacts", "", false);
+    contacts_.setGazeboZOffset(task_.gazebo_z_offset);
     contacts_.addSurface("SHELF", shelf_topic, rightPolicy(task_).support_collision, true,
       [this] {return monitor_shelf_.load();});
   }
@@ -98,7 +100,8 @@ public:
     if (right_weld_ && !left_placed) {left_weld_->release(true);right_weld_->release(true);}
     monitor_shelf_ = stage == "shelf_place";
     const bool ready = fc::waitForControllers(node_,
-      {"arm_1_controller", "arm_2_controller", "right_gripper_controller"}, 90s);
+      {"arm_1_controller", "arm_2_controller", "right_gripper_controller",
+        "right_gripper_finger2_controller"}, 90s);
     require(ready && gripper_.waitForServer(20s), "Right arm/gripper not ready");
     motion_.connect();
     world_ = std::make_unique<fc::WorldModel>(arm().getRobotModel(), task_);
@@ -108,7 +111,8 @@ public:
     arm().setEndEffectorLink(tcp());arm().setPoseReferenceFrame("world");
     arm().setPlanningTime(10);arm().setNumPlanningAttempts(3);
     arm().setGoalPositionTolerance(0.0005);arm().setGoalOrientationTolerance(0.001);
-    arm().setMaxVelocityScalingFactor(fc::speed(0.40));arm().setMaxAccelerationScalingFactor(fc::speed(0.40));
+    arm().setMaxVelocityScalingFactor(task_.free_velocity);
+    arm().setMaxAccelerationScalingFactor(task_.free_acceleration);
     require(arm().startStateMonitor(15) && left.startStateMonitor(15), "Robot state unavailable");
     require(motion_.scene().getAttachedObjects({"target_box"}).empty(),
         "Box still attached; restart simulation");
@@ -145,7 +149,7 @@ public:
     motion_.linear(pick, 0.1, LinearMode::pickup);motion_.waitAt(&pick, 0.0005, 0.005);
     safe();waitTableSupport();
     RCLCPP_INFO(node_->get_logger(), "RIGHT PICK TARGET SETTLED: closing right gripper");
-    gripper_.command(0.018, true);
+    gripper_.command(fc::kGraspTarget, true);
     if (right_weld_) {right_weld_->attach();}  // test mode: rigid for the transfer motions
     const auto grasped = box_.stable();const auto tcp_pose = arm().getCurrentPose(tcp()).pose;
     const Eigen::Vector3d reference =
@@ -200,11 +204,20 @@ public:
     const Eigen::Vector3d desired_center = frontCenter();
     const Eigen::Vector3d target = desired_center - rotation(shelf) * reference;
     shelf.position.x = target.x();shelf.position.y = target.y();shelf.position.z = target.z();
-    arm().setMaxVelocityScalingFactor(fc::speed(0.10));arm().setMaxAccelerationScalingFactor(fc::speed(0.10));
+    arm().setMaxVelocityScalingFactor(task_.carry_velocity);
+    arm().setMaxAccelerationScalingFactor(task_.carry_acceleration);
     RCLCPP_INFO(node_->get_logger(),
         "RIGHT SHELF TRANSFER START: box target=(%.3f, %.3f, %.4f)", desired_center.x(),
         desired_center.y(), desired_center.z());
-    arm().setPoseTarget(shelf);executePlan();arm().clearPoseTargets();
+    arm().setPoseTarget(shelf);
+    motion_.executePlan(fc::PlanOptions{}, nullptr, [this](const Group::Plan & plan) {
+        moveit_msgs::msg::RobotTrajectory limited = plan.trajectory;
+        motion_.limitTcpAngularSpeed(limited, task_.carry_angular_velocity, "SHELF FRONT");
+        safe();
+        require(arm().execute(limited) == moveit::core::MoveItErrorCode::SUCCESS,
+          "Execution failed");
+      });
+    arm().clearPoseTargets();
     motion_.waitAt(&shelf, 0.0015, 0.005);
     holdAt("RIGHT SHELF FRONT", reference, reference_angle, drift, angle);
     const auto shelf_box = box_.fresh();
@@ -233,10 +246,13 @@ private:
   // In front of the shelf at the approach height (12 cm out, 8 cm above the resting centre).
   Eigen::Vector3d frontCenter() const
   {
-    return cell_.center + Eigen::Vector3d(0, -inward_ * 0.12, 0.08);
+    return cell_.center + Eigen::Vector3d(0, -inward_ * 0.12, task_.shelf_lift);
   }
   // Inside the shelf at the approach height, above the resting centre.
-  Eigen::Vector3d insertCenter() const {return cell_.center + Eigen::Vector3d(0, 0, 0.08);}
+  Eigen::Vector3d insertCenter() const
+  {
+    return cell_.center + Eigen::Vector3d(0, 0, task_.shelf_lift);
+  }
   // Lowest allowed bottom of the carried box during the shelf transfer: 8 cm above the tabletop
   // over the table, 17.5 mm above the target board near the target shelf, and the lower of the
   // two in between. (Level 2: 0.48 m everywhere, the former single floor.)
@@ -304,7 +320,9 @@ private:
         continue;
       }
       trajectory_processing::TimeOptimalTrajectoryGeneration timing(0.00001, 0.005, 0.000001);
-      if (!timing.computeTimeStamps(trajectory, fc::speed(0.10), fc::speed(0.10))) {continue;}
+      if (!timing.computeTimeStamps(trajectory, task_.carry_velocity, task_.carry_acceleration)) {
+        continue;
+      }
       bool valid = true;
       for (size_t i = 0; i < trajectory.getWayPointCount(); ++i) {
         const auto & waypoint = trajectory.getWayPoint(i);
@@ -324,6 +342,7 @@ private:
       trajectory.getRobotTrajectoryMsg(motion);
       RCLCPP_INFO(node_->get_logger(), "RIGHT CLEARANCE START: %.0f mm, joint margin=%.4f rad",
         rise * 1000, margin);
+      motion_.limitTcpAngularSpeed(motion, task_.carry_angular_velocity, "RIGHT CLEARANCE");
       safe();
       require(arm().execute(motion) == moveit::core::MoveItErrorCode::SUCCESS,
         "Clearance lift execution failed");
@@ -420,7 +439,7 @@ private:
           end.linear() = q.toRotationMatrix();
           end.translation() = cell_.center + Eigen::Vector3d(0, 0, 0.0002) - q * relative;
           Eigen::Isometry3d above = end;
-          above.translation().z() += 0.0798;
+          above.translation().z() += task_.shelf_lift - 0.0002;
           Eigen::Isometry3d front = above;
           front.translation().y() -= inward_ * 0.12;
           auto state = scene->getCurrentState();
@@ -476,8 +495,8 @@ private:
       {"insert", insertCenter()},
       {"descent", rest + Eigen::Vector3d(0, 0, 0.002)},
       {"seat", rest},
-      {"retreat-up", rest + Eigen::Vector3d(0, 0, 0.08)},
-      {"retreat-out", rest + Eigen::Vector3d(0, -inward_ * 0.12, 0.08)}}};
+      {"retreat-up", rest + Eigen::Vector3d(0, 0, task_.shelf_lift)},
+      {"retreat-out", rest + Eigen::Vector3d(0, -inward_ * 0.12, task_.shelf_lift)}}};
     const auto * group = front.getJointModelGroup(names_.group);
     auto state = front;
     double margin = jointLimitMargin(state, group);
@@ -521,8 +540,9 @@ private:
       advance.addSuffixWayPoint(*path[i], 0.0);
     }
     trajectory_processing::TimeOptimalTrajectoryGeneration timing(0.00001, 0.01, 0.000001);
-    if (!timing.computeTimeStamps(advance, fc::speed(kShelfTransferScale),
-      fc::speed(kShelfTransferScale))) {return false;}
+    if (!timing.computeTimeStamps(advance, task_.carry_velocity, task_.carry_acceleration)) {
+      return false;
+    }
     advance.getRobotTrajectoryMsg(transfer.advance);
     if (!checkShelfTransfer(transfer.advance, scene, relative, relative_angle,
         limitBefore(0.09), "advance"))
@@ -583,8 +603,9 @@ private:
       return false;
     }
     trajectory_processing::TimeOptimalTrajectoryGeneration timing(0.00001, 0.01, 0.000001);
-    if (!timing.computeTimeStamps(turn, fc::speed(kShelfTransferScale),
-      fc::speed(kShelfTransferScale))) {return false;}
+    if (!timing.computeTimeStamps(turn, task_.carry_velocity, task_.carry_acceleration)) {
+      return false;
+    }
     turn.getRobotTrajectoryMsg(motion);
     if (!checkShelfTransfer(motion, scene, relative, relative_angle, limitBefore(0.24),
         "timed-turn"))
@@ -628,9 +649,14 @@ private:
   {
     constexpr double kMonitorTolerance = 0.035;  // measured box may sag 35 mm below its floor
     safe();
-    auto execution = std::async(std::launch::async, [this, &plan]() {return arm().execute(plan);});
+    moveit_msgs::msg::RobotTrajectory limited = plan;
+    motion_.limitTcpAngularSpeed(limited, task_.carry_angular_velocity, "SHELF TRANSFER");
+    auto execution = std::async(std::launch::async,
+        [this, &limited]() {return arm().execute(limited);});
     double min_bottom = std::numeric_limits<double>::infinity();
     double max_drift = 0.0;
+    std::pair<Pose, Pose> worst;
+    fc::CarryTrace trace(node_, "SHELF TRANSFER");
     int consecutive_drift = 0;
     try {
       while (execution.wait_for(100ms) == std::future_status::timeout) {
@@ -640,8 +666,11 @@ private:
         const auto hand_inverse = rotation(hand).inverse();
         const double drift = (hand_inverse * (point(box) - point(hand)) - relative).norm();
         const double angle = relative_angle.angularDistance(hand_inverse * rotation(box));
+        trace.sample(hand, drift, angle);
         min_bottom = std::min(min_bottom, box_.bottom(box));
-        max_drift = std::max(max_drift, drift);
+        if (drift > max_drift) {max_drift = drift;worst = {box, hand};}
+        if (drift > 0.008 || angle > 0.1222) {gripReport("SHELF TRANSFER OVER LIMIT", box, hand,
+            relative, relative_angle);}
         require(box_.bottom(box) > boxFloor(point(box)) - kMonitorTolerance,
           "Box descended below physical transfer clearance");
         consecutive_drift = (drift > 0.008 || angle > 0.1222) ? consecutive_drift + 1 : 0;
@@ -661,6 +690,8 @@ private:
     RCLCPP_INFO(node_->get_logger(),
       "SHELF TRANSFER MONITOR PASSED: min_box_bottom=%.4f m max_sampled_drift=%.3f mm",
       min_bottom, max_drift * 1000);
+    if (max_drift > 0) {gripReport("SHELF TRANSFER WORST", worst.first, worst.second, relative,
+        relative_angle);}
   }
   void placeOnShelf(const Eigen::Vector3d & reference, const Eigen::Quaterniond & reference_angle)
   {
@@ -670,8 +701,8 @@ private:
     Eigen::Quaterniond relative_angle = rotation(hand).inverse() * rotation(box);
     arm().setGoalJointTolerance(0.00005);
     arm().setGoalPositionTolerance(0.00015);arm().setGoalOrientationTolerance(0.0005);
-    arm().setMaxVelocityScalingFactor(fc::speed(kShelfTransferScale));
-    arm().setMaxAccelerationScalingFactor(fc::speed(kShelfTransferScale));
+    arm().setMaxVelocityScalingFactor(task_.carry_velocity);
+    arm().setMaxAccelerationScalingFactor(task_.carry_acceleration);
     arm().setPlanningTime(2.0);
     ShelfTransfer transfer;
     Eigen::Quaterniond aligned = chooseShelfApproach(relative, relative_angle, transfer);
@@ -728,7 +759,7 @@ private:
     motion_.waitAt(&goal, 0.0003, 0.0015);
     contacts_.setSeating(true);
     configureContacts(true, false, true);
-    const auto before_relax = box_.fresh();gripper_.command(0.0198, true);
+    const auto before_relax = box_.fresh();gripper_.command(fc::kSeatRelax, true);
     box = box_.stable();hand = arm().getCurrentPose(tcp()).pose;
     RCLCPP_INFO(node_->get_logger(), "SHELF GRIP RELAX: shift=%.3f mm gap=%.3f mm",
       (point(box) - point(before_relax)).norm() * 1000, (box_.bottom(box) - cell_.surface) * 1000);
@@ -777,8 +808,9 @@ private:
     gripper_.command(0.04, false);motion_.detachBox();
     box = box_.stable();
     release_slip = std::max(release_slip, (point(box) - point(release_reference)).norm());
-    addBox(box);goal = arm().getCurrentPose(tcp()).pose;goal.position.z += 0.08;
-    RCLCPP_INFO(node_->get_logger(), "SHELF RETREAT CLEARANCE: raise 80 mm with open gripper");
+    addBox(box);goal = arm().getCurrentPose(tcp()).pose;goal.position.z += task_.shelf_lift;
+    RCLCPP_INFO(node_->get_logger(), "SHELF RETREAT CLEARANCE: raise %.0f mm with open gripper",
+      task_.shelf_lift * 1000);
     motion_.linear(goal, 0.05, LinearMode::normal, kExecJointMargin);  // open-hand lift, 5 %
     motion_.waitAt(&goal, 0.001, 0.005);
     require(onShelf(), "Box lost shelf support during clearance lift");
@@ -813,13 +845,17 @@ private:
   {
     const auto sim_start = node_->now();const auto wall_start = Wall::now();
     seconds = fc::holdSeconds(seconds);
+    Pose last_box, last_hand;
     while ((node_->now() - sim_start).seconds() < seconds) {
       require(Wall::now() - wall_start < 30s, "Right carry hold clock timed out");safe();
       const auto box = box_.fresh();const auto hand = arm().getCurrentPose(tcp()).pose;
+      last_box = box;last_hand = hand;
       drift = std::max(drift,
           (rotation(hand).inverse() * (point(box) - point(hand)) - reference).norm());
       angle = std::max(angle,
           reference_angle.angularDistance(rotation(hand).inverse() * rotation(box)));
+      if (!(drift < 0.005 && angle < 0.0873)) {gripReport(label, box, hand, reference,
+          reference_angle);}
       require(drift < 0.005 && angle < 0.0873,
           std::string(label) + ": right grasp slipped or rotated");
       require(welded() || contacts_.fingersFresh(1s),
@@ -828,6 +864,27 @@ private:
     }
     RCLCPP_INFO(node_->get_logger(), "%s HOLD PASSED: drift=%.3f mm angle=%.3f deg", label,
       drift * 1000, angle * 180 / M_PI);
+    gripReport(std::string(label) + " HOLD END", last_box, last_hand, reference, reference_angle);
+  }
+
+  // Diagnosis: box offset from its grasp reference in the hand frame, rotation, finger state.
+  // Offsets that vanish at rest are measurement lag; a growing finger opening means the fingers
+  // are pushed apart (weak squeeze); a lasting offset at constant fingers is a friction slip.
+  void gripReport(const std::string & label, const Pose & box, const Pose & hand,
+    const Eigen::Vector3d & reference, const Eigen::Quaterniond & reference_angle)
+  {
+    const Eigen::Quaterniond hand_inverse = rotation(hand).inverse();
+    const Eigen::Vector3d offset = hand_inverse * (point(box) - point(hand)) - reference;
+    const Eigen::AngleAxisd turn(reference_angle.inverse() * (hand_inverse * rotation(box)));
+    const Eigen::Vector3d axis = turn.angle() > 1e-6 ? turn.axis() : Eigen::Vector3d::Zero();
+    const auto f = gripper_.fingerState();
+    RCLCPP_WARN(node_->get_logger(),
+      "GRIP DIAG %s: offset_hand=(%.2f, %.2f, %.2f) mm |%.2f| angle=%.2f deg axis_hand=(%.2f, "
+      "%.2f, %.2f) fingers=%.2f/%.2f mm effort=%.1f/%.1f", label.c_str(), offset.x() * 1000,
+      offset.y() * 1000, offset.z() * 1000, offset.norm() * 1000, turn.angle() * 180 / M_PI,
+      axis.x(), axis.y(), axis.z(), f[0] * 1000, f[1] * 1000, f[2], f[3]);
+    RCLCPP_WARN(node_->get_logger(), "CONTACT DIAG %s: %s", label.c_str(),
+      contacts_.fingerContactSummary(point(box)).c_str());
   }
 
   void safe()
@@ -881,8 +938,8 @@ private:
 
   Group::Plan planPark(Group & group, const moveit::core::RobotState * raised = nullptr)
   {
-    group.setMaxVelocityScalingFactor(fc::speed(0.40));
-    group.setMaxAccelerationScalingFactor(fc::speed(0.40));
+    group.setMaxVelocityScalingFactor(task_.free_velocity);  // left arm parks empty
+    group.setMaxAccelerationScalingFactor(task_.free_acceleration);
     group.setPlanningTime(10);
     group.setGoalJointTolerance(0.001);
     require(group.setJointValueTarget(ready_joints_), "Invalid parking target");
@@ -1017,7 +1074,6 @@ private:
   // planned one) cannot push an accepted candidate below the execution margin.
   static constexpr double kExecJointMargin = 0.05;
   // Shelf turn and advance speed scale: 10 % (was 6 %); the box is monitored at 100 Hz.
-  static constexpr double kShelfTransferScale = 0.10;
   static constexpr double kPlanJointMargin = 0.07;
   Group::Plan planPickupApproach(const Pose & pre, const Pose & pick)
   {

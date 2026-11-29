@@ -57,6 +57,13 @@ public:
   bool fingersFresh(std::chrono::milliseconds age) const;
   ContactStamp support() const;    // box resting on `support_collision` (box sensor)
   ContactStamp surfaceBox(const std::string & surface) const;  // surface sensor saw the box
+  // Diagnosis of the finger-box contact patches from the latest box-sensor message: points per
+  // finger, their largest pairwise distance (a spread near 0 means a point/line contact with no
+  // torsional resistance), summed contact force and the distance of the box centre from the
+  // line through both patch centroids (lever arm of inertial torques about that line).
+  // box_center is in the MoveIt world frame; contact positions come in the Gazebo frame.
+  std::string fingerContactSummary(const Eigen::Vector3d & box_center) const;
+  void setGazeboZOffset(double value) {gazebo_z_offset_ = value;}
 
 private:
   static bool has(const std::string & a, const std::string & b, const std::string & key)
@@ -74,6 +81,9 @@ private:
   bool any_seen_ = false, unexpected_ = false, carry_contact_ = false;
   bool carrying_ = false, seating_ = false;
   std::array<Wall::time_point, 2> fingers_{};
+  std::array<std::vector<Eigen::Vector3d>, 2> finger_points_;
+  std::array<double, 2> finger_force_{};
+  double gazebo_z_offset_ = 0.0;
   ContactStamp support_;
   std::map<std::string, ContactStamp> surface_box_;
   std::map<std::string, bool> robot_touched_;

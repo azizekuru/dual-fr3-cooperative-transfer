@@ -63,6 +63,19 @@ struct TaskConfig
   double speed_scale = 1.0;       // test mode: multiplies every motion speed (capped at 1.0)
   bool rigid_grasp = false;       // test mode: weld the box to the hand while grasped
   std::string verify = "full";    // "fast": shorter hold/observation windows (common.hpp)
+  // Vertical lift inside a shelf cell (pick lift, insert height, open-hand retreat). The
+  // compartment cells are 0.155 m high, so their layout uses 0.04 m.
+  double shelf_lift = 0.08;
+  // Planned (OMPL/TOTG) motion speeds, as MoveIt velocity/acceleration scaling factors.
+  // Box-free moves: full velocity. Carrying: the box pivots about the finger contact line
+  // under acceleration (13 deg at 0.20), so only the velocity is raised; acceleration stays at
+  // the validated 0.10. Short precise/contact moves keep their own fixed scales.
+  double free_velocity = 0.7, free_acceleration = 0.40;  // 1.0 overshot joint4's limit
+  double carry_velocity = 0.30, carry_acceleration = 0.10;
+  double carry_angular_velocity = 0.8;  // rad/s TCP turn-rate cap while holding the box
+  std::string table_transfer = "topdown";  // "topdown": turn during the transfer; "side"
+  // Gazebo collision name of the target board ("" = "<shelf>_level_<level>_collision").
+  std::string target_support_collision;
 
   static TaskConfig fromParameters(const rclcpp::Node & node);
 };

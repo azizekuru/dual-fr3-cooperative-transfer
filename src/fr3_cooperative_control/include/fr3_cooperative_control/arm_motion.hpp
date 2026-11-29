@@ -47,6 +47,9 @@ struct PlanOptions
   // Collect up to this many accepted plans and execute the shortest (OMPL is randomised;
   // the first accepted route can be much longer than necessary).
   int best_of = 1;
+  // Selection cost among the accepted plans (default: planned duration). E.g. the duration
+  // after the carry turn-rate cap, so routes with needless wrist rotation lose.
+  std::function<double(const Group::Plan &)> cost;
 };
 
 class ArmMotion
@@ -92,6 +95,17 @@ public:
   void detachBox();
   // Set box-vs-link allowed collisions; links not listed keep their current entry.
   void setBoxCollisions(const std::vector<std::pair<std::string, bool>> & entries);
+
+  // Carry limit: if the TCP turns faster than max_angular_speed (rad/s) anywhere on a timed
+  // trajectory, stretch its timing uniformly so that the peak equals the limit (velocities
+  // /k, accelerations /k^2). In Gazebo the held box slips about the finger contact line once
+  // the hand turns faster than ~0.9 rad/s (30 N) - a contact-solver artefact, not physics.
+  // Returns the applied stretch factor (1 = unchanged).
+  double limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & trajectory,
+    double max_angular_speed, const std::string & label);
+  // Stretch factor limitTcpAngularSpeed would apply (>= 1), and the peak TCP turn rate.
+  double angularStretch(const moveit_msgs::msg::RobotTrajectory & trajectory,
+    double max_angular_speed, double * peak = nullptr);
 
   // Duration of a timed plan (seconds).
   static double planDuration(const Group::Plan & plan);

@@ -379,9 +379,61 @@ double ArmMotion::planDuration(const Group::Plan & plan)
   return t.sec + 1e-9 * t.nanosec;
 }
 
+double ArmMotion::angularStretch(const moveit_msgs::msg::RobotTrajectory & trajectory,
+  double max_angular_speed, double * peak_out)
+{
+  const auto & points = trajectory.joint_trajectory.points;
+  const auto & joints = trajectory.joint_trajectory.joint_names;
+  if (peak_out) {*peak_out = 0;}
+  if (points.size() < 2 || max_angular_speed <= 0) {return 1.0;}
+  moveit::core::RobotState state(group_->getRobotModel());
+  state.setToDefaultValues();
+  const auto * tcp_link = state.getRobotModel()->getLinkModel(names_.tcp);
+  auto orientation = [&](const trajectory_msgs::msg::JointTrajectoryPoint & p) {
+      state.setVariablePositions(joints, p.positions);state.update();
+      return Eigen::Quaterniond(state.getGlobalLinkTransform(tcp_link).rotation());
+    };
+  double peak = 0;
+  Eigen::Quaterniond last = orientation(points.front());
+  for (size_t i = 1; i < points.size(); ++i) {
+    const Eigen::Quaterniond q = orientation(points[i]);
+    const double dt = rclcpp::Duration(points[i].time_from_start).seconds() -
+      rclcpp::Duration(points[i - 1].time_from_start).seconds();
+    if (dt > 1e-6) {peak = std::max(peak, last.angularDistance(q) / dt);}
+    last = q;
+  }
+  if (peak_out) {*peak_out = peak;}
+  return std::max(1.0, peak / max_angular_speed);
+}
+
+double ArmMotion::limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & trajectory,
+  double max_angular_speed, const std::string & label)
+{
+  auto & points = trajectory.joint_trajectory.points;
+  double peak = 0;
+  const double k = angularStretch(trajectory, max_angular_speed, &peak);
+  if (points.size() < 2) {return 1.0;}
+  const double before = rclcpp::Duration(points.back().time_from_start).seconds();
+  if (k <= 1.0) {
+    RCLCPP_INFO(node_->get_logger(), "CARRY ANGULAR LIMIT %s: peak hand_w=%.2f rad/s <= %.2f",
+      label.c_str(), peak, max_angular_speed);
+    return 1.0;
+  }
+  for (auto & p : points) {
+    p.time_from_start = rclcpp::Duration::from_seconds(
+      rclcpp::Duration(p.time_from_start).seconds() * k);
+    for (auto & v : p.velocities) {v /= k;}
+    for (auto & a : p.accelerations) {a /= k * k;}
+  }
+  RCLCPP_INFO(node_->get_logger(),
+    "CARRY ANGULAR LIMIT %s: peak hand_w=%.2f rad/s > %.2f, slowed x%.2f (%.1f -> %.1f s)",
+    label.c_str(), peak, max_angular_speed, k, before, before * k);
+  return k;
+}
+
 void ArmMotion::executePlan(const PlanOptions & options, const Accept & accept, const Run & run)
 {
-  Group::Plan plan;int accepted = 0;
+  Group::Plan plan;int accepted = 0;double best = 0;
   std::vector<double> durations;
   for (int attempt = 0; attempt < options.attempts && accepted < options.best_of; ++attempt) {
     if (options.clamp_start) {setClampedStartState();} else {group_->setStartStateToCurrentState();}
@@ -389,8 +441,9 @@ void ArmMotion::executePlan(const PlanOptions & options, const Accept & accept, 
     if (group_->plan(candidate) == moveit::core::MoveItErrorCode::SUCCESS &&
       (!accept || accept(candidate)))
     {
-      durations.push_back(planDuration(candidate));
-      if (accepted == 0 || planDuration(candidate) < planDuration(plan)) {plan = candidate;}
+      const double cost = options.cost ? options.cost(candidate) : planDuration(candidate);
+      durations.push_back(cost);
+      if (accepted == 0 || cost < best) {plan = candidate;best = cost;}
       ++accepted;
       continue;
     }
@@ -403,8 +456,8 @@ void ArmMotion::executePlan(const PlanOptions & options, const Accept & accept, 
   if (options.best_of > 1) {
     std::string all;
     for (double d : durations) {all += (all.empty() ? "" : ", ") + std::to_string(d).substr(0, 4);}
-    RCLCPP_INFO(node_->get_logger(), "PLAN SELECTED: shortest of %d accepted, %.1f s (%s s)",
-      accepted, planDuration(plan), all.c_str());
+    RCLCPP_INFO(node_->get_logger(), "PLAN SELECTED: best of %d accepted, %.1f s (%s: %s)",
+      accepted, best, options.cost ? "effective s" : "s", all.c_str());
   }
   if (run) {run(plan);return;}
   if (before_execute_) {before_execute_();}
