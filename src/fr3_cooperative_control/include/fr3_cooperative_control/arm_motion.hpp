@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include <eigen_stl_containers/eigen_stl_vector_container.h>
 #include <moveit/move_group_interface/move_group_interface.hpp>
 #include <moveit/planning_scene/planning_scene.hpp>
 #include <moveit/planning_scene_interface/planning_scene_interface.hpp>
@@ -117,13 +118,34 @@ public:
   // full-state collision check (held box included) and `margin` joint margin; the valid
   // posture closest to the current joints (smallest largest-joint change) - the least
   // reconfiguration. Logs the reasons when no posture is valid.
+  // `accept` (optional) is called with the IK scene for every valid posture; only accepted
+  // postures count (e.g. "the following carry path is feasible from here").
+  using IkAccept = std::function<bool(const std::shared_ptr<planning_scene::PlanningScene> &,
+      const moveit::core::RobotState &)>;
   bool closestIk(const Pose & target, double margin, std::vector<double> & best,
-    double & best_change, const std::string & label);
+    double & best_change, const std::string & label, const IkAccept & accept = nullptr);
+
+  // Rehearsal shared by both arms (planning only): from `start`, the carried Cartesian path
+  // `carried` (TCP poses, 2 mm steps) with the held box, then `free` (TCP poses) after the
+  // release with the box left behind. Every step: full-state collision check (held box
+  // included), joint margin >= `margin`, no IK branch jump (<= 0.05 rad per 2 mm step).
+  // `grasp_box` set: the box is still a world object (pick) - it is attached at the grasp for
+  // the carried part. Otherwise the start state already carries it (attached in the scene).
+  // Returns false with the failing stage in `why`.
+  bool probeCarryPath(const std::shared_ptr<planning_scene::PlanningScene> & scene,
+    const moveit::core::RobotState & start, const Pose * grasp_box, double box_size,
+    const EigenSTL::vector_Isometry3d & carried, const EigenSTL::vector_Isometry3d & free,
+    double margin, std::string & why);
 
   // Diagnosis: the smallest distance along a plan between this arm (its links and the held box)
   // and everything else (world objects such as the box on the pedestal, and the fixed cell parts:
   // table, pedestal, racks, neighbour cubes, the other arm), with the closest pair.
   void reportClearance(const Group::Plan & plan, const std::string & label);
+
+  // Refuse to start from an invalid measured posture (outside a joint bound by > 4 mrad, or in
+  // collision): logs the joints and colliding pairs and throws with a clear message. Gazebo
+  // sometimes starts with an arm collapsed before its controller holds it.
+  void checkStartState(const std::string & label);
 
   // Duration of a timed plan (seconds).
   static double planDuration(const Group::Plan & plan);
