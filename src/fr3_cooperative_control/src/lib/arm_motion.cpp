@@ -10,6 +10,9 @@
 #include <thread>
 
 #include <Eigen/SVD>
+#include <moveit_msgs/msg/attached_collision_object.hpp>
+#include <moveit_msgs/msg/collision_object.hpp>
+#include <shape_msgs/msg/solid_primitive.hpp>
 #include <moveit/collision_detection/collision_common.hpp>
 #include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
@@ -477,15 +480,107 @@ void ArmMotion::reportClearance(const Group::Plan & plan, const std::string & la
     points.size() > 1 ? 100.0 * at / (points.size() - 1) : 0.0, points.size());
 }
 
+bool ArmMotion::probeCarryPath(const std::shared_ptr<planning_scene::PlanningScene> & scene,
+  const moveit::core::RobotState & start, const Pose * grasp_box, double box_size,
+  const EigenSTL::vector_Isometry3d & carried, const EigenSTL::vector_Isometry3d & free,
+  double margin, std::string & why)
+{
+  const auto * group = start.getJointModelGroup(names_.group);
+  const auto * tcp_link = start.getLinkModel(names_.tcp);
+  auto probe = scene->diff();
+  probe->setCurrentState(start);  // first the posture, then the attachment (setCurrentState
+  if (grasp_box) {                // replaces the attached bodies)
+    moveit_msgs::msg::CollisionObject remove;remove.id = "target_box";
+    remove.header.frame_id = "world";remove.operation = remove.REMOVE;
+    probe->processCollisionObjectMsg(remove);
+    auto posture = start;posture.update();
+    const Eigen::Isometry3d grasp = posture.getGlobalLinkTransform(tcp_link);
+    Eigen::Isometry3d box_world = Eigen::Isometry3d::Identity();
+    box_world.translation() = point(*grasp_box);
+    box_world.linear() = rotation(*grasp_box).toRotationMatrix();
+    const Eigen::Isometry3d relative = grasp.inverse() * box_world;
+    moveit_msgs::msg::AttachedCollisionObject attached;
+    attached.link_name = names_.tcp;
+    attached.touch_links = {names_.left_finger, names_.right_finger, names_.hand};
+    attached.object.id = "probe_box";attached.object.header.frame_id = names_.tcp;
+    attached.object.operation = attached.object.ADD;
+    shape_msgs::msg::SolidPrimitive primitive;primitive.type = primitive.BOX;
+    primitive.dimensions = {box_size, box_size, box_size};
+    Pose p;p.position.x = relative.translation().x();p.position.y = relative.translation().y();
+    p.position.z = relative.translation().z();
+    const Eigen::Quaterniond r(relative.rotation());
+    p.orientation.w = r.w();p.orientation.x = r.x();p.orientation.y = r.y();p.orientation.z = r.z();
+    attached.object.primitives.push_back(primitive);attached.object.primitive_poses.push_back(p);
+    probe->processAttachedCollisionObjectMsg(attached);
+  }
+  const auto valid = [&probe, margin](moveit::core::RobotState * s,
+    const moveit::core::JointModelGroup * joints, const double * values) {
+      s->setJointGroupPositions(joints, values);s->update();
+      return s->satisfiesBounds(joints) && jointLimitMargin(*s, joints) >= margin &&
+             !probe->isStateColliding(*s);  // full state: the held box included
+    };
+  auto run = [&](moveit::core::RobotState & state, const EigenSTL::vector_Isometry3d & poses,
+      const char * stage) {
+      if (poses.empty()) {return true;}
+      std::vector<moveit::core::RobotStatePtr> path;
+      const double fraction = moveit::core::CartesianInterpolator::computeCartesianPath(
+        &state, group, path, tcp_link, poses, true, moveit::core::MaxEEFStep(0.002, 0.02),
+        moveit::core::CartesianPrecision{}, valid, kinematics::KinematicsQueryOptions());
+      if (fraction < 0.999 || path.empty() || maxJointJump(path, group) > 0.05) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s (%.0f%% feasible)", stage, 100.0 * fraction);
+        why = text;
+        return false;
+      }
+      state = *path.back();
+      return true;
+    };
+  auto state = probe->getCurrentState();
+  if (!run(state, carried, "carried path")) {return false;}
+  // Released: the box stays where it was put down; the opened hand leaves without it.
+  state.clearAttachedBodies();  // attached bodies live in the state, not in the world
+  probe->setCurrentState(state);
+  return run(state, free, "free retreat");
+}
+
+void ArmMotion::checkStartState(const std::string & label)
+{
+  planning_scene::PlanningScene scene(group_->getRobotModel());
+  require(scene.setPlanningSceneMsg(sceneSnapshot()), label + " start scene import failed");
+  const auto & state = scene.getCurrentState();
+  const auto * group = state.getJointModelGroup(names_.group);
+  std::string joints, outside;
+  for (const auto & name : group->getVariableNames()) {
+    const auto & b = state.getRobotModel()->getVariableBounds(name);
+    const double q = state.getVariablePosition(name);
+    char text[64];std::snprintf(text, sizeof(text), " %s=%.3f", name.c_str(), q);joints += text;
+    if (q < b.min_position_ - 0.004 || q > b.max_position_ + 0.004) {outside += text;}
+  }
+  collision_detection::CollisionRequest request;request.contacts = true;request.max_contacts = 5;
+  request.group_name = names_.group;  // only collisions of this arm's links
+  collision_detection::CollisionResult result;
+  scene.checkCollision(request, result, state);
+  std::string pairs;
+  for (const auto & [pair, contacts] : result.contacts) {pairs += " [" + pair.first + " <-> " + pair.second + "]";}
+  if (outside.empty() && !result.collision) {return;}
+  RCLCPP_ERROR(node_->get_logger(), "%s START STATE INVALID: outside bounds:%s; colliding:%s; joints:%s",
+    label.c_str(), outside.empty() ? " none" : outside.c_str(), pairs.empty() ? " none" : pairs.c_str(),
+    joints.c_str());
+  throw std::runtime_error(label + ": the simulation started with the arm in an invalid posture "
+    "(collapsed before its controller held it) - restart the simulation");
+}
+
 double ArmMotion::effectiveDuration(const Group::Plan & plan, double max_angular_speed)
 {
   return planDuration(plan) * angularStretch(plan.trajectory, max_angular_speed);
 }
 
 bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<double> & best,
-  double & best_change, const std::string & label)
+  double & best_change, const std::string & label, const IkAccept & accept)
 {
-  planning_scene::PlanningScene scene(group_->getRobotModel());
+  // Owned by a shared_ptr: probes derive diff scenes from it.
+  const auto scene_ptr = std::make_shared<planning_scene::PlanningScene>(group_->getRobotModel());
+  auto & scene = *scene_ptr;
   require(scene.setPlanningSceneMsg(sceneSnapshot()), label + " IK scene import failed");
   const auto * group = scene.getRobotModel()->getJointModelGroup(names_.group);
   const auto valid = [&scene, margin](moveit::core::RobotState * s,
@@ -500,8 +595,9 @@ bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<d
   scene.getCurrentState().copyJointGroupPositions(group, current);
   std::mt19937 rng(std::random_device{}());
   std::uniform_real_distribution<double> perturb(-0.5, 0.5);
-  int solutions = 0, raw = 0, margin_fail = 0, collision_fail = 0;best_change = 1e9;
-  for (int attempt = 0; attempt < 16 && solutions < 6; ++attempt) {
+  int solutions = 0, raw = 0, margin_fail = 0, collision_fail = 0, path_fail = 0;
+  best_change = 1e9;
+  for (int attempt = 0; attempt < 24 && solutions < 6; ++attempt) {
     auto state = scene.getCurrentState();
     if (attempt > 0 && attempt <= 8) {
       auto near = current;
@@ -520,6 +616,8 @@ bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<d
       }
       continue;
     }
+    state.update();
+    if (accept && !accept(scene_ptr, state)) {++path_fail;continue;}
     std::vector<double> joints;state.copyJointGroupPositions(group, joints);
     double change = 0;
     for (size_t i = 0; i < joints.size(); ++i) {change = std::max(change, std::abs(joints[i] - current[i]));}
@@ -527,9 +625,10 @@ bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<d
     if (change < best_change) {best_change = change;best = joints;}
   }
   RCLCPP_INFO(node_->get_logger(),
-    "%s IK: %d valid (<= 16 seeds), closest max joint change %.2f rad; invalid IK solutions: %d "
-    "(margin < %.2f: %d, colliding: %d)", label.c_str(), solutions,
-    solutions ? best_change : 0.0, raw, margin, margin_fail, collision_fail);
+    "%s IK: %d valid (<= 24 seeds), closest max joint change %.2f rad; rejected by the "
+    "following path: %d; invalid IK solutions: %d (margin < %.2f: %d, colliding: %d)",
+    label.c_str(), solutions, solutions ? best_change : 0.0, path_fail, raw, margin,
+    margin_fail, collision_fail);
   return solutions > 0;
 }
 

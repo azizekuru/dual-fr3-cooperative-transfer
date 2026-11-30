@@ -133,6 +133,7 @@ public:
       "Box moved while parking the left arm");
     RCLCPP_INFO(node_->get_logger(), "LEFT PARK PASSED");
     if (stage == "left_park") {return;}
+    motion_.checkStartState("RIGHT ARM");  // as the left arm
     gripper_.command(0.04, false);
     park(arm());
     const auto initial = box_.stable();
@@ -387,8 +388,26 @@ private:
     const Eigen::Vector3d tcp_target = frontCenter() - aligned * relative;
     front.position.x = tcp_target.x();front.position.y = tcp_target.y();
     front.position.z = tcp_target.z();
+    // As the left arm at the hand-off: only front postures from which the rest is feasible -
+    // insertion and descent with the box, then the open-hand raise and retreat (a top-row
+    // insertion once stopped at the joint1 margin, 0.049 rad).
+    const Eigen::Vector3d insert_offset = insertCenter() - frontCenter();
+    const double descent = insertCenter().z() - (cell_.center.z() + 0.002);
+    const auto feasible = [&](const std::shared_ptr<planning_scene::PlanningScene> & scene,
+      const moveit::core::RobotState & posture) {
+        const Eigen::Isometry3d at_front = posture.getGlobalLinkTransform(tcp());
+        Eigen::Isometry3d inserted = at_front;inserted.translation() += insert_offset;
+        Eigen::Isometry3d lowered = inserted;lowered.translation().z() -= descent;
+        Eigen::Isometry3d raised = lowered;raised.translation().z() += task_.shelf_lift;
+        Eigen::Isometry3d out = raised;out.translation().y() -= inward_ * 0.12;
+        std::string why;
+        if (motion_.probeCarryPath(scene, posture, nullptr, task_.box_size,
+          {inserted, lowered}, {raised, out}, kCarryProbeMargin, why)) {return true;}
+        RCLCPP_INFO(node_->get_logger(), "SHELF FRONT posture rejected: %s", why.c_str());
+        return false;
+      };
     std::vector<double> joints;double change = 0;
-    if (!motion_.closestIk(front, 0.07, joints, change, "SHELF FRONT")) {return false;}
+    if (!motion_.closestIk(front, 0.07, joints, change, "SHELF FRONT", feasible)) {return false;}
     auto scene = std::make_shared<planning_scene::PlanningScene>(arm().getRobotModel());
     require(scene->setPlanningSceneMsg(motion_.sceneSnapshot()), "Shelf front scene import failed");
     const double y_limit = limitBefore(0.118);  // must stay in front of the shelf opening
@@ -404,7 +423,7 @@ private:
       motion_.executePlan(options,
         [&](const Group::Plan & plan) {
           return checkShelfTransfer(plan.trajectory, *scene, relative, relative_angle, y_limit,
-            "front-ik");
+                   "front-ik");
         },
         [&](const Group::Plan & plan) {
           executed = true;
@@ -1199,6 +1218,9 @@ private:
   // planned one) cannot push an accepted candidate below the execution margin.
   static constexpr double kExecJointMargin = 0.05;
   // Shelf turn and advance speed scale: 10 % (was 6 %); the box is monitored at 100 Hz.
+  // Rehearsed carry paths keep a little more than the 0.05 rad the executed fine paths need:
+  // the real box sits slightly differently in the hand than in the rehearsal.
+  static constexpr double kCarryProbeMargin = 0.06;
   static constexpr double kPlanJointMargin = 0.07;
   // Table pickup grasp. Pitched hand-off: a 20 deg pitched-down side grasp (the box is then
   // placed in the shelf with the same grasp - no roll about the finger axis); approached
@@ -1255,7 +1277,9 @@ private:
 
   Group::Plan planPickupApproach(const Pose & pre, const Pose & pick)
   {
-    planning_scene::PlanningScene scene(arm().getRobotModel());
+    // Owned by a shared_ptr: the carry rehearsal derives diff scenes from it.
+    const auto scene_ptr = std::make_shared<planning_scene::PlanningScene>(arm().getRobotModel());
+    auto & scene = *scene_ptr;
     require(scene.setPlanningSceneMsg(motion_.sceneSnapshot()), "Pickup probe scene import failed");
     auto & acm = scene.getAllowedCollisionMatrixNonConst();
     acm.setEntry("target_box", names_.left_finger, true);
@@ -1271,6 +1295,21 @@ private:
       if (!state.setFromIK(group, target, tcp(), 0.08, valid)) {continue;}
       std::vector<moveit::core::RobotStatePtr> path;
       if (!motion_.checkedFinePath(scene, state, pick, path, kPlanJointMargin)) {continue;}
+      {
+        // As on the left arm's pick: rehearse, with the box attached at the grasp, the 8 cm
+        // lift and the 10 cm clearance raise that follow before choosing this candidate.
+        Eigen::Isometry3d lifted = path.back()->getGlobalLinkTransform(tcp());
+        lifted.translation().z() += 0.08;
+        Eigen::Isometry3d raised = lifted;raised.translation().z() += 0.10;
+        std::string why;
+        if (!motion_.probeCarryPath(scene_ptr, *path.back(), &pickup_box_, task_.box_size,
+          {lifted, raised}, {}, kExecJointMargin, why))
+        {
+          RCLCPP_INFO(node_->get_logger(), "RIGHT PICK candidate %d rejected: %s", attempt + 1,
+            why.c_str());
+          continue;
+        }
+      }
       std::vector<double> joints;
       state.copyJointGroupPositions(group, joints);
       if (!arm().setJointValueTarget(joints)) {continue;}

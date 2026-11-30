@@ -119,6 +119,7 @@ public:
       require(seen, "Box contact sensor unavailable; refusing placement test");
     }
     gripper_.command(0.04, false);
+    motion_.checkStartState("LEFT ARM");  // as the right arm
     arm().setJointValueTarget(std::vector<double>{0, -0.785, 0, -2.356, 0, 1.571, 0.785});
     executePlan();motion_.waitAt(nullptr);
     addBox(initial);allowFingers();
@@ -440,8 +441,33 @@ private:
     char label[96];
     std::snprintf(label, sizeof(label), "TABLE TRANSFER (%s, %.0f cm, variant %d)", mode.c_str(),
       height * 100, variant);
-    return motion_.closestIk(target_pose, 0.07, best, best_change, label);
+    // As the right arm at the shelf front: only arrival postures from which the rest is
+    // feasible - the descent with the box to the pre-place height and on to 2 mm above the
+    // support, then the open-hand retreat.
+    const auto feasible = [this, height](
+      const std::shared_ptr<planning_scene::PlanningScene> & scene,
+      const moveit::core::RobotState & posture) {
+        const Eigen::Isometry3d arrival = posture.getGlobalLinkTransform(tcp());
+        EigenSTL::vector_Isometry3d carried;
+        Eigen::Isometry3d step = arrival;
+        if (height > 0.10 + 1e-6) {step.translation().z() -= height - 0.10;carried.push_back(step);}
+        step.translation().z() -= 0.10 - (task_.box_size / 2 + 0.002);
+        carried.push_back(step);
+        Eigen::Vector3d approach = arrival.linear() * Eigen::Vector3d::UnitZ();approach.z() = 0;
+        const Eigen::Vector3d back = approach.norm() > 0.3 ?
+          Eigen::Vector3d(-approach.normalized()) : Eigen::Vector3d(0, -1, 0);
+        Eigen::Isometry3d out = step;out.translation() += 0.12 * back;
+        std::string why;
+        if (motion_.probeCarryPath(scene, posture, nullptr, task_.box_size, carried, {out},
+          kCarryProbeMargin, why)) {return true;}
+        RCLCPP_INFO(node_->get_logger(), "TABLE TRANSFER posture rejected: %s", why.c_str());
+        return false;
+      };
+    return motion_.closestIk(target_pose, 0.07, best, best_change, label, feasible);
   }
+  // Rehearsed carry paths keep a little more than the 0.05 rad the executed fine paths need
+  // (same value as the right arm).
+  static constexpr double kCarryProbeMargin = 0.06;
 
   // Cartesian straight-line approach from the current state, validated like the OMPL
   // candidates: full-state collision check including the held box, joint margin, no IK branch
@@ -971,8 +997,18 @@ private:
           std::vector<moveit::core::RobotStatePtr> approach;
           if (!motion_.checkedFinePath(scene, state, c.pick, approach, kPlanMargin)) {continue;}
           stage = "lift/retreat";
-          if (!probeExit(scene, *approach.back(), box, in, retreat, kExecMargin, group, tcp_link)) {
-            continue;
+          {
+            // Shared with the right arm's pick: with the box attached at the grasp, the lift
+            // and the retreat out of the shelf.
+            Eigen::Isometry3d lifted = approach.back()->getGlobalLinkTransform(tcp_link);
+            lifted.translation().z() += task_.shelf_lift;
+            Eigen::Isometry3d out = lifted;out.translation() -= retreat * in;
+            std::string why;
+            if (!motion_.probeCarryPath(scene_ptr, *approach.back(), &box, task_.box_size,
+              {lifted, out}, {}, kExecMargin, why))
+            {
+              continue;
+            }
           }
           state.copyJointGroupPositions(group, c.pre_joints);
           RCLCPP_INFO(node_->get_logger(),
@@ -987,54 +1023,6 @@ private:
     }  // any_pitch
     throw std::runtime_error("No pick grasp with a collision-checked approach, lift and retreat");
   }
-  // With the box attached at the grasp, lift 8 cm and retreat `retreat` away from the shelf.
-  bool probeExit(const planning_scene::PlanningScene & scene, moveit::core::RobotState state,
-    const Pose & box, const Eigen::Vector3d & in, double retreat, double margin,
-    const moveit::core::JointModelGroup * group, const moveit::core::LinkModel * tcp_link)
-  {
-    auto held = scene.diff();
-    moveit_msgs::msg::CollisionObject remove;remove.id = "target_box";
-    remove.header.frame_id = "world";remove.operation = remove.REMOVE;
-    held->processCollisionObjectMsg(remove);
-    state.update();
-    const Eigen::Isometry3d grasp = state.getGlobalLinkTransform(tcp_link);
-    Eigen::Isometry3d box_world = Eigen::Isometry3d::Identity();
-    box_world.translation() = point(box);box_world.linear() = rotation(box).toRotationMatrix();
-    const Eigen::Isometry3d relative = grasp.inverse() * box_world;
-    moveit_msgs::msg::AttachedCollisionObject attached;
-    attached.link_name = tcp();
-    attached.touch_links = {names_.left_finger, names_.right_finger, names_.hand};
-    attached.object.id = "probe_box";attached.object.header.frame_id = tcp();
-    attached.object.operation = attached.object.ADD;
-    shape_msgs::msg::SolidPrimitive primitive;primitive.type = primitive.BOX;
-    primitive.dimensions = {task_.box_size, task_.box_size, task_.box_size};
-    Pose p;p.position.x = relative.translation().x();p.position.y = relative.translation().y();
-    p.position.z = relative.translation().z();
-    const Eigen::Quaterniond r(relative.rotation());
-    p.orientation.w = r.w();p.orientation.x = r.x();p.orientation.y = r.y();p.orientation.z = r.z();
-    attached.object.primitives.push_back(primitive);attached.object.primitive_poses.push_back(p);
-    held->processAttachedCollisionObjectMsg(attached);
-    held->setCurrentState(state);
-    auto start = held->getCurrentState();
-    Eigen::Isometry3d up = grasp;up.translation().z() += task_.shelf_lift;
-    Eigen::Isometry3d out = up;out.translation() -= retreat * in;
-    const EigenSTL::vector_Isometry3d waypoints = {up, out};
-    std::vector<moveit::core::RobotStatePtr> path;
-    const double fraction = moveit::core::CartesianInterpolator::computeCartesianPath(
-      &start, group, path, tcp_link, waypoints, true, moveit::core::MaxEEFStep(0.002),
-      moveit::core::CartesianPrecision{},
-      // Full-state check: includes the attached box (its TCP link is not in the arm group).
-      [&held, margin](moveit::core::RobotState * s, const moveit::core::JointModelGroup * joints,
-      const double * values) {
-        s->setJointGroupPositions(joints, values);s->update();
-        return s->satisfiesBounds(joints) &&
-               fc::ArmMotion::jointLimitMargin(*s, joints) >= margin && !held->isStateColliding(*s);
-      },
-      kinematics::KinematicsQueryOptions());
-    // 2 mm steps: a joint change above 0.05 rad means the IK switched configuration.
-    return fraction >= 0.999 && !path.empty() && fc::ArmMotion::maxJointJump(path, group) <= 0.05;
-  }
-
   void holdTransferred(
     const char * label, const Eigen::Vector3d & reference,
     const Eigen::Quaterniond & reference_angle, double & max_drift, double & max_angle,
