@@ -95,6 +95,12 @@ if(BUILD_TESTING)
   target_compile_features(simulation_hold_clock_test PRIVATE cxx_std_17)
   target_include_directories(simulation_hold_clock_test PRIVATE include)
   add_test(NAME simulation_hold_clock_test COMMAND simulation_hold_clock_test)
+  # Offline: incomplete fine paths are diagnosed without crashing (run via
+  # launch/fine_path_diagnosis_test.launch.py, which supplies the robot model).
+  add_executable(fine_path_diagnosis_test test/fine_path_diagnosis_test.cpp)
+  target_link_libraries(fine_path_diagnosis_test fr3_cooperative_core)
+  ament_target_dependencies(fine_path_diagnosis_test ${CORE_DEPENDENCIES} moveit_ros_planning)
+  install(TARGETS fine_path_diagnosis_test DESTINATION lib/${PROJECT_NAME})
   find_package(ament_lint_auto REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

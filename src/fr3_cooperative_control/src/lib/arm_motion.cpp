@@ -140,8 +140,12 @@ bool ArmMotion::checkedFinePath(
 // Jacobian's smallest singular value there (near 0 = near a singularity: some Cartesian
 // direction needs very large joint motion).
 void ArmMotion::diagnoseFineStop(const planning_scene::PlanningScene & scene,
-  const moveit::core::RobotState & last, const Pose & target, double min_joint_margin)
+  const moveit::core::RobotState & last_state, const Pose & target, double min_joint_margin)
 {
+  // The state handed in may have stale link transforms (e.g. the start copy or the last
+  // interpolated waypoint); reading them trips MoveIt's checkLinkTransforms() assertion.
+  moveit::core::RobotState last(last_state);
+  last.update();
   const auto * group = last.getJointModelGroup(names_.group);
   const auto * tcp_link = last.getLinkModel(names_.tcp);
   const Eigen::Isometry3d from = last.getGlobalLinkTransform(tcp_link);
