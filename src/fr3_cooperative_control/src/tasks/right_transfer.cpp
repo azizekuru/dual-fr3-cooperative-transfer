@@ -406,38 +406,46 @@ private:
         RCLCPP_INFO(node_->get_logger(), "SHELF FRONT posture rejected: %s", why.c_str());
         return false;
       };
-    std::vector<double> joints;double change = 0;
-    if (!motion_.closestIk(front, 0.07, joints, change, "SHELF FRONT", feasible)) {return false;}
+    const auto postures = motion_.validIks(front, 0.07, "SHELF FRONT", feasible);
+    if (postures.empty()) {return false;}
     auto scene = std::make_shared<planning_scene::PlanningScene>(arm().getRobotModel());
     require(scene->setPlanningSceneMsg(motion_.sceneSnapshot()), "Shelf front scene import failed");
     const double y_limit = limitBefore(0.118);  // must stay in front of the shelf opening
-    bool executed = false;
     fc::PlanOptions options;
     options.attempts = 10;options.clamp_start = true;options.log_attempts = true;
     options.best_of = 3;
     options.cost = [this](const Group::Plan & plan) {
         return motion_.effectiveDuration(plan, task_.carry_angular_velocity);
       };
-    arm().setJointValueTarget(joints);
-    try {
-      motion_.executePlan(options,
-        [&](const Group::Plan & plan) {
-          return checkShelfTransfer(plan.trajectory, *scene, relative, relative_angle, y_limit,
-                   "front-ik");
-        },
-        [&](const Group::Plan & plan) {
-          executed = true;
-          RCLCPP_INFO(node_->get_logger(), "SHELF TRANSFER START (IK front, %.1f s planned)",
-            fc::ArmMotion::planDuration(plan));
-          executeShelfTransfer(plan.trajectory, relative, relative_angle);
-        });
-    } catch (const std::exception & error) {
-      if (executed) {throw;}
-      RCLCPP_WARN(node_->get_logger(), "SHELF FRONT IK NOT PLANNED (%s); using the search",
-        error.what());
-      return false;
+    // The closest posture can have no accepted route (e.g. every plan to it dips the box below
+    // the floor): try the next closest ones before the search, which turns the hand much more.
+    const size_t tries = std::min(postures.size(), fc::ArmMotion::kPostureTries);
+    for (size_t k = 0; k < tries; ++k) {
+      bool executed = false;
+      arm().setJointValueTarget(postures[k].joints);
+      try {
+        motion_.executePlan(options,
+          [&](const Group::Plan & plan) {
+            return checkShelfTransfer(plan.trajectory, *scene, relative, relative_angle, y_limit,
+                     "front-ik");
+          },
+          [&](const Group::Plan & plan) {
+            executed = true;
+            RCLCPP_INFO(node_->get_logger(),
+              "SHELF TRANSFER START (IK front, posture %zu/%zu, %.1f s planned)", k + 1, tries,
+              fc::ArmMotion::planDuration(plan));
+            executeShelfTransfer(plan.trajectory, relative, relative_angle);
+          });
+        return true;
+      } catch (const std::exception & error) {
+        if (executed) {throw;}
+        RCLCPP_WARN(node_->get_logger(),
+          "SHELF FRONT IK posture %zu/%zu (max joint change %.2f rad) NOT PLANNED (%s)%s", k + 1,
+          tries, postures[k].change, error.what(),
+          k + 1 < tries ? "; trying the next posture" : "; using the search");
+      }
     }
-    return true;
+    return false;
   }
 
   bool checkShelfTransfer(
