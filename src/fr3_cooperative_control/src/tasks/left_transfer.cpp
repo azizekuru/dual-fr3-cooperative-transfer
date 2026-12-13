@@ -260,42 +260,65 @@ public:
     // IK first (closest valid posture to the current one = least wrist reconfiguration),
     // then plan to those joints. A pose target let OMPL time out 10 x 10 s when no valid goal
     // posture existed. Highest reachable arrival height first (20, 15, 10 cm).
-    std::vector<double> goal_joints;bool use_ik = false;
+    // Every accepted posture of every variant at the first reachable height, closest first.
+    struct Candidate
+    {
+      Pose target;
+      fc::ArmMotion::IkPosture posture;
+    };
+    std::vector<Candidate> candidates;
+    double arrival_height = 0.20;
     if (mode != "side") {
       const int variants = mode == "topdown" ? 2 : 4;
       for (const double height : {0.20, 0.15, 0.10}) {
-        double best_change = 1e9;
         for (int variant = 0; variant < variants; ++variant) {
           const Pose candidate = transfer_target(mode, variant, height);
           if (!keepsUpFace(rotation(candidate) * reference_angle, "TABLE TRANSFER target")) {
             continue;
           }
-          std::vector<double> joints;double change = 0;
-          if (closestTransferIk(candidate, joints, change, mode, variant, height) &&
-            change < best_change)
-          {
-            best_change = change;goal_joints = joints;table = candidate;use_ik = true;
+          for (auto & posture : transferIks(candidate, mode, variant, height)) {
+            candidates.push_back({candidate, std::move(posture)});
           }
         }
-        if (use_ik) {desired_center.z() = handoff.surface + height;break;}
+        if (!candidates.empty()) {arrival_height = height;break;}
       }
-      if (!use_ik) {
+      std::sort(candidates.begin(), candidates.end(),
+        [](const Candidate & a, const Candidate & b) {return a.posture.change < b.posture.change;});
+      if (candidates.empty()) {
         RCLCPP_WARN(node_->get_logger(),
           "TABLE TRANSFER %s: no valid posture; falling back to the side target", mode.c_str());
         require(keepsUpFace(rotation(table) * reference_angle, "TABLE TRANSFER side fallback"),
           "No table transfer target keeps the box's up face (keep_up_face)");
       }
     }
-    try {
-      if (use_ik) {arm().setJointValueTarget(goal_joints);} else {arm().setPoseTarget(table);}
-      executePlan(clear_of_table, run, 3, effective);  // best of 3 accepted routes
-    } catch (const std::exception & error) {
-      arm().clearPoseTargets();
-      if (executed || !use_ik) {throw;}
-      // Nothing moved: no accepted route to the IK target. Use the former side target.
+    // The closest posture can have no accepted route to it: try the next closest ones before
+    // the side target (which often cannot keep the box's up face).
+    bool planned = false;
+    std::string last_error;
+    const size_t tries = std::min(candidates.size(), fc::ArmMotion::kPostureTries);
+    for (size_t k = 0; k < tries && !planned; ++k) {
+      arm().setJointValueTarget(candidates[k].posture.joints);
+      try {
+        executePlan(clear_of_table, run, 3, effective);  // best of 3 accepted routes
+        planned = true;table = candidates[k].target;
+        desired_center.z() = handoff.surface + arrival_height;
+      } catch (const std::exception & error) {
+        if (executed) {throw;}
+        last_error = error.what();
+        RCLCPP_WARN(node_->get_logger(),
+          "TABLE TRANSFER %s posture %zu/%zu (max joint change %.2f rad) NOT PLANNED (%s)%s",
+          mode.c_str(), k + 1, tries, candidates[k].posture.change, error.what(),
+          k + 1 < tries ? "; trying the next posture" : "");
+      }
+    }
+    if (candidates.empty()) {
+      arm().setPoseTarget(table);
+      executePlan(clear_of_table, run, 3, effective);
+    } else if (!planned) {
+      // Nothing moved: no accepted route to any tried IK posture. Use the former side target.
       RCLCPP_WARN(node_->get_logger(),
         "TABLE TRANSFER %s NOT PLANNED (%s); falling back to the side target", mode.c_str(),
-        error.what());
+        last_error.c_str());
       desired_center.z() = handoff.surface + 0.20;  // the side target's arrival height
       table = transfer_target("side");
       require(keepsUpFace(rotation(table) * reference_angle, "TABLE TRANSFER side fallback"),
@@ -432,11 +455,11 @@ private:
     throw std::runtime_error("Table contact/level support not verified; refusing gripper open");
   }
 
-  // IK for a carry target: up to 40 seeds (current, near-current, random), full-state
-  // collision check including the held box and the planning joint margin; returns the valid
-  // posture closest to the current joints (largest single-joint change minimised).
-  bool closestTransferIk(const Pose & target_pose, std::vector<double> & best,
-    double & best_change, const std::string & mode, int variant, double height)
+  // IK for a carry target: up to 24 seeds (current, near-current, random), full-state
+  // collision check including the held box and the planning joint margin; returns every
+  // distinct accepted posture, closest to the current joints first.
+  std::vector<fc::ArmMotion::IkPosture> transferIks(const Pose & target_pose,
+    const std::string & mode, int variant, double height)
   {
     char label[96];
     std::snprintf(label, sizeof(label), "TABLE TRANSFER (%s, %.0f cm, variant %d)", mode.c_str(),
@@ -463,7 +486,7 @@ private:
         RCLCPP_INFO(node_->get_logger(), "TABLE TRANSFER posture rejected: %s", why.c_str());
         return false;
       };
-    return motion_.closestIk(target_pose, 0.07, best, best_change, label, feasible);
+    return motion_.validIks(target_pose, 0.07, label, feasible);
   }
   // Rehearsed carry paths keep a little more than the 0.05 rad the executed fine paths need
   // (same value as the right arm).

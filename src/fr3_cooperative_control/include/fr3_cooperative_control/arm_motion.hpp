@@ -124,6 +124,18 @@ public:
       const moveit::core::RobotState &)>;
   bool closestIk(const Pose & target, double margin, std::vector<double> & best,
     double & best_change, const std::string & label, const IkAccept & accept = nullptr);
+  // The same search, but every distinct accepted posture (joints, largest single-joint change
+  // from the current posture), closest first. Callers try them in order before a fallback:
+  // the closest posture alone can have no acceptable route to it.
+  struct IkPosture
+  {
+    std::vector<double> joints;
+    double change;
+  };
+  std::vector<IkPosture> validIks(const Pose & target, double margin, const std::string & label,
+    const IkAccept & accept = nullptr);
+  // How many of those postures (closest first) a carry tries before its fallback.
+  static constexpr size_t kPostureTries = 3;
 
   // Rehearsal shared by both arms (planning only): from `start`, the carried Cartesian path
   // `carried` (TCP poses, 2 mm steps) with the held box, then `free` (TCP poses) after the

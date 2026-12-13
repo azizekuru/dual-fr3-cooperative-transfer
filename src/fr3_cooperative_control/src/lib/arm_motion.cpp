@@ -582,6 +582,15 @@ double ArmMotion::effectiveDuration(const Group::Plan & plan, double max_angular
 bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<double> & best,
   double & best_change, const std::string & label, const IkAccept & accept)
 {
+  const auto postures = validIks(target_pose, margin, label, accept);
+  if (postures.empty()) {best_change = 1e9;return false;}
+  best = postures.front().joints;best_change = postures.front().change;
+  return true;
+}
+
+std::vector<ArmMotion::IkPosture> ArmMotion::validIks(const Pose & target_pose, double margin,
+  const std::string & label, const IkAccept & accept)
+{
   // Owned by a shared_ptr: probes derive diff scenes from it.
   const auto scene_ptr = std::make_shared<planning_scene::PlanningScene>(group_->getRobotModel());
   auto & scene = *scene_ptr;
@@ -600,7 +609,7 @@ bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<d
   std::mt19937 rng(std::random_device{}());
   std::uniform_real_distribution<double> perturb(-0.5, 0.5);
   int solutions = 0, raw = 0, margin_fail = 0, collision_fail = 0, path_fail = 0;
-  best_change = 1e9;
+  std::vector<IkPosture> postures;
   for (int attempt = 0; attempt < 24 && solutions < 6; ++attempt) {
     auto state = scene.getCurrentState();
     if (attempt > 0 && attempt <= 8) {
@@ -626,14 +635,24 @@ bool ArmMotion::closestIk(const Pose & target_pose, double margin, std::vector<d
     double change = 0;
     for (size_t i = 0; i < joints.size(); ++i) {change = std::max(change, std::abs(joints[i] - current[i]));}
     ++solutions;
-    if (change < best_change) {best_change = change;best = joints;}
+    // Several seeds often converge to the same posture: keep each posture once.
+    const bool known = std::any_of(postures.begin(), postures.end(),
+      [&joints](const IkPosture & p) {
+        for (size_t i = 0; i < joints.size(); ++i) {
+          if (std::abs(p.joints[i] - joints[i]) > 0.01) {return false;}
+        }
+        return true;
+      });
+    if (!known) {postures.push_back({joints, change});}
   }
+  std::sort(postures.begin(), postures.end(),
+    [](const IkPosture & a, const IkPosture & b) {return a.change < b.change;});
   RCLCPP_INFO(node_->get_logger(),
-    "%s IK: %d valid (<= 24 seeds), closest max joint change %.2f rad; rejected by the "
-    "following path: %d; invalid IK solutions: %d (margin < %.2f: %d, colliding: %d)",
-    label.c_str(), solutions, solutions ? best_change : 0.0, path_fail, raw, margin,
-    margin_fail, collision_fail);
-  return solutions > 0;
+    "%s IK: %d valid (<= 24 seeds, %zu distinct), closest max joint change %.2f rad; rejected "
+    "by the following path: %d; invalid IK solutions: %d (margin < %.2f: %d, colliding: %d)",
+    label.c_str(), solutions, postures.size(), postures.empty() ? 0.0 : postures.front().change,
+    path_fail, raw, margin, margin_fail, collision_fail);
+  return postures;
 }
 
 double ArmMotion::angularStretch(const moveit_msgs::msg::RobotTrajectory & trajectory,
