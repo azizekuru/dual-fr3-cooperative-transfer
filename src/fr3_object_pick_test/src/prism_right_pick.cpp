@@ -1,0 +1,727 @@
+// Physical right-arm prism pickup after the separate, validated left placement.
+#include <future>
+#include <thread>
+#include <mutex>
+#include <limits>
+#include <optional>
+#include <control_msgs/action/gripper_command.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
+#include <moveit/robot_state/attached_body.hpp>
+#include <moveit_msgs/msg/attached_collision_object.hpp>
+#include <shape_msgs/msg/solid_primitive.hpp>
+#include "fr3_cooperative_control/arm_motion.hpp"
+#include "fr3_cooperative_control/box_tracker.hpp"
+#include "fr3_cooperative_control/contact_monitor.hpp"
+#include "fr3_cooperative_control/controllers.hpp"
+#include "checked_timing.hpp"
+#include "prism_grasp_geometry.hpp"
+#include "left_park_evidence.hpp"
+namespace fc=fr3_cooperative_control;
+using fc::Pose;using fc::Wall;using fc::require;
+using namespace std::chrono_literals;
+
+class RightHand {
+  using Action=control_msgs::action::GripperCommand;
+  rclcpp::Node::SharedPtr n_;
+  std::array<rclcpp_action::Client<Action>::SharedPtr,2> clients_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_;
+  std::mutex mutex_;
+  std::array<double,2> q_{};
+  std::array<Wall::time_point,2> received_{};
+public:
+  explicit RightHand(rclcpp::Node::SharedPtr n):n_(n) {
+    sub_=n->create_subscription<sensor_msgs::msg::JointState>("/joint_states",rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::JointState::ConstSharedPtr m){
+        std::lock_guard<std::mutex> lock(mutex_);
+        for(size_t i=0;i<m->name.size() && i<m->position.size();++i) for(int j=0;j<2;++j)
+          if(m->name[i]=="right_fr3v2_finger_joint"+std::to_string(j+1)) {q_[j]=m->position[i];received_[j]=Wall::now();}
+      });
+    clients_={rclcpp_action::create_client<Action>(n,"/right_gripper_controller/gripper_cmd"),
+      rclcpp_action::create_client<Action>(n,"/right_gripper_finger2_controller/gripper_cmd")};
+  }
+  void command(bool close,double width=.04,double position=-1) {
+    require(width==.04 || width==.06,"Unsupported right prism grasp width");
+    require(position<0 || (position>=0 && position<=.04),"Invalid right finger setpoint");
+    Action::Goal goal;goal.command.position=position>=0 ? position : (close ? width/2-.0005 : .04);goal.command.max_effort=20;
+    std::array<rclcpp_action::ClientGoalHandle<Action>::SharedPtr,2> handles;
+    for(int i=0;i<2;++i) {
+      require(clients_[i]->wait_for_action_server(20s),"Right finger action unavailable");
+      auto f=clients_[i]->async_send_goal(goal);require(f.wait_for(5s)==std::future_status::ready,"Right finger goal timeout");
+      handles[i]=f.get();require(bool(handles[i]),"Right finger goal rejected");
+    }
+    for(int i=0;i<2;++i) {
+      auto f=clients_[i]->async_get_result(handles[i]);
+      if(f.wait_for(30s)!=std::future_status::ready) {
+        for(int j=0;j<2;++j) clients_[j]->async_cancel_goal(handles[j]);
+        throw std::runtime_error("Right gripper result timeout");
+      }
+      const auto result=f.get();
+      require(result.code==rclcpp_action::ResultCode::SUCCEEDED ||
+        (close && result.code==rclcpp_action::ResultCode::ABORTED && result.result && result.result->stalled),"Right finger action failed");
+    }
+    std::this_thread::sleep_for(500ms);std::lock_guard<std::mutex> lock(mutex_);
+    for(int i=0;i<2;++i) {
+      require(Wall::now()-received_[i]<1s,"Right physical finger state stale");
+      require(close ? q_[i]>width/2-.0015 && q_[i]<width/2+.002 : std::abs(q_[i]-goal.command.position)<.001,
+        "Right physical finger opening does not match prism width");
+    }
+    RCLCPP_INFO(n_->get_logger(),"RIGHT PRISM FINGERS: %.3f / %.3f mm, width=%.0f mm",q_[0]*1000,q_[1]*1000,width*1000);
+  }
+};
+
+class RightPick {
+  using Scene=std::shared_ptr<planning_scene::PlanningScene>;
+  rclcpp::Node::SharedPtr n_;
+  const fc::ObjectBinding binding_=fc::objectBindingFromNode(n_);
+  const std::string object_id_=binding_.id;
+  fc::ArmNames names_{"right"},left_names_{"left"};
+  fc::BoxTracker box_;
+  fc::ContactMonitor contacts_;
+  fc::ArmMotion right_,left_;
+  RightHand hand_;
+  prism::LeftParkEvidence left_park_evidence_;
+  std::mutex left_park_mutex_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr left_park_sub_;
+  bool external_left_parking_=false;
+  std::string waiting_left_object_;
+  std::vector<double> waiting_left_joints_;
+  bool return_after_clearance_=false;
+  std::vector<double> clearance_start_joints_;
+  Eigen::Vector3d expected_,relative_;
+  Eigen::Quaterniond relative_q_;
+  Eigen::Vector3d dims_;
+  bool cylinder_=false;
+  double surface_,width_=0,drift_=0,angle_=0;
+  bool carrying_=false;
+  Pose initial_;
+  std::string stage_;
+  Eigen::Vector3d table_center_,table_size_,shelf_target_;
+  double travel_z_,shelf_front_;
+  std::vector<std::array<double,6>> environment_;
+  int target_row_=3,target_col_=1;
+  bool transfer_=false;
+  bool probing_=false,entering_=false;
+  std::array<double,5> selected_route_{};
+  bool reuse_checked_shelf_route_=false;
+  using ShelfRoute=std::array<std::optional<moveit_msgs::msg::RobotTrajectory>,6>;
+  bool searchMode() const {return stage_=="shelf_search" || stage_=="shelf_entry" || stage_=="shelf_place";}
+  std::unique_ptr<fc::ContactMonitor> shelf_contacts_;
+  bool seating_=false,released_=false;
+  double shelf_surface_=0,release_slip_=0;
+  Eigen::Vector3d seat_goal_;
+  std::array<double,6> support_board_{};
+  Pose release_ref_;
+  double min_table_bottom_=std::numeric_limits<double>::infinity();
+  void carryGeometry(const Eigen::Isometry3d & tf,bool physical=false) {
+    const Eigen::Vector3d half=prism_test::halfExtents(tf.linear(),dims_,cylinder_);
+    require(tf.linear()(2,2)>std::cos(physical ? .05236 : .003),"Right carried prism not upright");
+    require((probing_ && !physical) || (seating_ && tf.translation().y()<shelf_front_+.034) || (physical && entering_ && tf.translation().y()<shelf_front_+.034) || tf.translation().y()+half.y()<shelf_front_-(physical ? .01 : .03),"Right prism entered shelf before qualified insertion");
+    if(seating_) {
+      require((tf.translation()-seat_goal_).head<2>().norm()<.003 &&
+        tf.translation().z()-half.z()>=shelf_surface_-.0003 &&
+        tf.translation().z()<seat_goal_.z()+.041 && tf.linear()(2,2)>std::cos(.00873),"Prism left shelf seating corridor");
+    }
+    for(const auto & b:environment_) {
+      if(seating_ && b==support_board_) continue;
+      Eigen::Vector3d gap;
+      for(int i=0;i<3;++i) gap[i]=std::max(std::abs(tf.translation()[i]-b[i])-half[i]-b[i+3]/2,0.);
+      require(gap.norm()>=(physical ? .005 : .015),"Right carried prism too close to table/rack");
+    }
+    if(std::abs(tf.translation().x()-table_center_.x())<=table_size_.x()/2+half.x()+.03 &&
+       std::abs(tf.translation().y()-table_center_.y())<=table_size_.y()/2+half.y()+.03) {
+      const double bottom=tf.translation().z()-half.z();
+      require(bottom>table_center_.z()+table_size_.z()/2+(physical ? .01 : .03),"Right prism too low over tabletop");
+      if(physical) min_table_bottom_=std::min(min_table_bottom_,bottom);
+    }
+  }
+  Pose boxTarget(const moveit::core::RobotState & state,const Eigen::Vector3d & center,double yaw=0) {
+    require(state.hasAttachedBody(object_id_),"Right transfer rehearsal lost exact prism");
+    const auto & tcp=state.getGlobalLinkTransform(names_.tcp);
+    const auto & box=state.getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front();
+    const Eigen::Quaterniond q=Eigen::Quaterniond(Eigen::AngleAxisd(yaw,Eigen::Vector3d::UnitZ()))*Eigen::Quaterniond(tcp.rotation());
+    const Eigen::Vector3d p=center-q*(tcp.inverse()*box.translation());Pose target;
+    target.position.x=p.x();target.position.y=p.y();target.position.z=p.z();
+    target.orientation.w=q.w();target.orientation.x=q.x();target.orientation.y=q.y();target.orientation.z=q.z();return target;
+  }
+  static fc::ContactPolicy policy() {
+    fc::ContactPolicy p;p.support_collision="table_top_collision_pedestal";
+    p.seat_allows_support_only=true;return p;
+  }
+  Scene scene(fc::ArmMotion & motion) {
+    auto s=std::make_shared<planning_scene::PlanningScene>(motion.group().getRobotModel());
+    require(s->setPlanningSceneMsg(motion.sceneSnapshot()),"Right prism scene import failed");return s;
+  }
+  moveit_msgs::msg::CollisionObject object(const Pose & p,double padding=0) {
+    moveit_msgs::msg::CollisionObject o;o.id=object_id_;o.header.frame_id="world";o.operation=o.ADD;
+    shape_msgs::msg::SolidPrimitive shape;
+    if(cylinder_) {
+      shape.type=shape.CYLINDER;
+      shape.dimensions={dims_.z()+2*padding,dims_.x()/2+padding};
+    } else {
+      shape.type=shape.BOX;
+      shape.dimensions={dims_.x()+2*padding,dims_.y()+2*padding,dims_.z()+2*padding};
+    }
+    o.primitives={shape};o.primitive_poses={p};return o;
+  }
+  double bottom(const Pose & p) {
+    return p.position.z-prism_test::halfExtents(fc::rotation(p).toRotationMatrix(),dims_,cylinder_).z();
+  }
+  bool support() {
+    const auto a=contacts_.support(),b=contacts_.surfaceBox("TABLE");const auto now=Wall::now();const auto sim=n_->now().nanoseconds();
+    return a.seen && b.seen && now-a.wall<1s && now-b.wall<1s && sim>=a.sim && sim-a.sim<250000000 && sim>=b.sim && sim-b.sim<250000000;
+  }
+  void safe() {
+    if(shelf_contacts_) require(!shelf_contacts_->unexpected() && !shelf_contacts_->carryContact() && !shelf_contacts_->robotTouched("SHELF"),"Unexpected shelf contact");
+    require(!contacts_.unexpected() && !contacts_.robotTouched("TABLE") && !contacts_.carryContact(),"Unexpected contact in right prism pickup");
+  }
+  void resting() {
+    safe();const auto p=box_.fresh();
+    require(support() && std::abs(bottom(p)-surface_)<.0003 && (fc::point(p)-fc::point(initial_)).norm()<.001,
+      "Prism moved or lost support before right grasp");
+  }
+  void held() {
+    safe();const auto p=box_.fresh(),tcp=right_.group().getCurrentPose().pose;
+    drift_=std::max(drift_,(fc::rotation(tcp).inverse()*(fc::point(p)-fc::point(tcp))-relative_).norm());
+    angle_=std::max(angle_,relative_q_.angularDistance(fc::rotation(tcp).inverse()*fc::rotation(p)));
+    require(drift_<.005 && angle_<.0873 && contacts_.fingersFresh(1s),"Right prism slipped, rotated or lost finger contact");
+    if(transfer_) {
+      Eigen::Isometry3d tf=Eigen::Isometry3d::Identity();tf.translation()=fc::point(p);tf.linear()=fc::rotation(p).toRotationMatrix();carryGeometry(tf,true);
+    } else require(bottom(p)>=surface_-.0003 && fc::rotation(p).toRotationMatrix()(2,2)>std::cos(.05236),"Right-held prism penetration/tilt");
+    if(!carrying_ && bottom(p)>surface_+.002) {contacts_.setCarrying(true);if(shelf_contacts_) shelf_contacts_->setCarrying(true);carrying_=true;}
+    safe();
+  }
+  void validate(const Scene & s,const moveit::core::RobotState & state,const fc::ArmNames & arm,bool carry_path=false) {
+    const auto * g=state.getJointModelGroup(arm.group);
+    require(state.satisfiesBounds(g),"Right prism path joint bounds failed");
+    require(fc::ArmMotion::jointLimitMargin(state,g)>=.05,"Right prism path joint margin failed");
+    require(!s->isStateColliding(state),"Right prism path full-scene collision failed");
+    if(state.hasAttachedBody(object_id_)) {
+      const auto & tf=state.getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front();
+      if(carry_path) {carryGeometry(tf);return;}
+      const double extent=prism_test::halfExtents(tf.linear(),dims_,cylinder_).z();
+      require(tf.translation().z()-extent>=surface_-.0003 &&
+        (tf.translation()-fc::point(initial_)).head<2>().norm()<.001 && tf.linear()(2,2)>std::cos(.003),
+        "Planned right lift leaves upright vertical prism corridor");
+    }
+  }
+  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false) {
+    if(searchMode()) {
+      auto start=s->getCurrentState();start.zeroVelocities();start.zeroAccelerations();s->setCurrentState(start);
+    }
+    std::vector<moveit::core::RobotStatePtr> points;
+    require(motion.checkedFinePath(*s,s->getCurrentState(),target,points,.05,true),"Right prism fine path rejected");
+    robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);
+    for(const auto & p:points) {validate(s,*p,motion.names(),carry_path);t.addSuffixWayPoint(*p,0);}
+    const robot_trajectory::RobotTrajectory raw(t,true);
+    if(!motion.timeWithRetry(t,scale,true)) {
+      RCLCPP_WARN(n_->get_logger(),"RIGHT PRISM TIMING FALLBACK: TOTG retries exhausted");
+      t=prism_test::checkedTiming(raw,motion.tcp(),scale,[&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);});
+    }
+    try {
+      for(size_t i=0;i<t.getWayPointCount();++i) validate(s,t.getWayPoint(i),motion.names(),carry_path);
+    } catch(const std::exception & e) {
+      if(!searchMode()) throw;
+      RCLCPP_WARN(n_->get_logger(),"PRISM SEARCH TIMING RECHECK: %s; checking exact-path alternative",e.what());
+      t=prism_test::checkedTiming(raw,motion.tcp(),scale,[&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);});
+      for(size_t i=0;i<t.getWayPointCount();++i) validate(s,t.getWayPoint(i),motion.names(),carry_path);
+    }
+    const auto & end=t.getLastWayPoint().getGlobalLinkTransform(motion.tcp());
+    require((end.translation()-fc::point(target)).norm()<.00005 && Eigen::Quaterniond(end.rotation()).angularDistance(fc::rotation(target))<.003,
+      "Right prism timed endpoint diverged");
+    if(carry_path) {
+      moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);motion.limitTcpAngularSpeed(msg,.3,"RIGHT PRISM SHELF CARRY");
+      t.setRobotTrajectoryMsg(raw.getFirstWayPoint(),msg);
+    }
+    return t;
+  }
+  void verifyWaitingLeftJoints(const moveit::core::RobotState & state) {
+    if(waiting_left_joints_.empty()) return;
+    std::vector<double> current;
+    state.copyJointGroupPositions(left_names_.group,current);
+    require(current.size()==waiting_left_joints_.size(),"Missing waiting left-arm joint state");
+    for(size_t i=0;i<current.size();++i)
+      require(std::abs(current[i]-waiting_left_joints_[i])<.003,"Left arm moved during table clearance");
+  }
+  void returnAfterClearance() {
+    auto snapshot=scene(right_);
+    auto & group=right_.group();
+    group.setStartState(snapshot->getCurrentState());
+    require(group.setJointValueTarget(clearance_start_joints_),"Invalid clearance return posture");
+    fc::Group::Plan plan;
+    require(group.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"No right-arm clearance return route");
+    checkPlan(right_,snapshot,plan,snapshot->getCurrentState());
+    execute(right_,plan.trajectory,false);
+    right_.waitAt(nullptr);
+    const auto reached=group.getCurrentJointValues();
+    require(reached.size()==clearance_start_joints_.size(),"Missing measured clearance return posture");
+    for(size_t i=0;i<reached.size();++i)
+      require(std::abs(reached[i]-clearance_start_joints_[i])<.003,"Right arm did not return to its clearance start posture");
+    RCLCPP_INFO(n_->get_logger(),"RIGHT CLEARANCE RETURN PASSED");
+  }
+  void execute(fc::ArmMotion & motion,const moveit_msgs::msg::RobotTrajectory & msg,bool holding) {
+    require(!external_left_parking_ || motion.names().group==names_.group,
+      "Coordinated right actor cannot send a left-arm trajectory");
+    const auto current=motion.group().getCurrentState(3);require(bool(current) && !msg.joint_trajectory.points.empty(),"Missing execution start state");
+    verifyWaitingLeftJoints(*current);
+    for(size_t i=0;i<msg.joint_trajectory.joint_names.size();++i)
+      require(std::abs(current->getVariablePosition(msg.joint_trajectory.joint_names[i])-msg.joint_trajectory.points.front().positions[i])<.01,
+        "Right prism execution start mismatch");
+    auto result=std::async(std::launch::async,[&]{return motion.group().execute(msg);});
+    try {
+      const auto deadline=Wall::now()+125s;
+      while(result.wait_for(100ms)!=std::future_status::ready) {
+        require(Wall::now()<deadline,"Right prism execution wall timeout");if(holding) held();else if(released_) releasedSample();else resting();
+        if(!waiting_left_joints_.empty()) {
+          const auto observed=motion.group().getCurrentState(1);
+          require(bool(observed),"Waiting left-arm state became unavailable");
+          verifyWaitingLeftJoints(*observed);
+        }
+      }
+      require(result.get()==moveit::core::MoveItErrorCode::SUCCESS,"Right prism execution failed");
+      if(holding) held();else if(released_) releasedSample();else resting();
+    }catch(...) {motion.group().stop();if(result.valid()) result.wait();throw;}
+  }
+  void execute(fc::ArmMotion & motion,robot_trajectory::RobotTrajectory & t,bool holding) {
+    moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);execute(motion,msg,holding);
+  }
+  void checkPlan(fc::ArmMotion & motion,const Scene & s,const fc::Group::Plan & plan,const moveit::core::RobotState & start) {
+    robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);t.setRobotTrajectoryMsg(start,plan.trajectory);
+    for(size_t i=0;i<t.getWayPointCount();++i) {
+      validate(s,t.getWayPoint(i),motion.names());if(i==0) continue;
+      const auto & a=t.getWayPoint(i-1);const auto & b=t.getWayPoint(i);double delta=0;
+      for(const auto & name:t.getGroup()->getVariableNames()) delta=std::max(delta,std::abs(a.getVariablePosition(name)-b.getVariablePosition(name)));
+      const int samples=std::max(2,static_cast<int>(std::ceil(delta/.005)));auto p=a;
+      for(int k=1;k<samples;++k) {a.interpolate(b,double(k)/samples,p);p.update();validate(s,p,motion.names());}
+    }
+  }
+  void parkLeft() {
+    require(!external_left_parking_,"Left parking belongs to the coordinator in external mode");
+    left_.checkStartState("LEFT BEFORE RIGHT PRISM PICK");
+    auto s=scene(left_);Pose up=left_.group().getCurrentPose().pose;up.position.z+=.08;
+    auto lift=path(left_,s,up,.08);const auto raised=lift.getLastWayPoint();
+    auto & g=left_.group();g.setStartState(raised);g.setJointValueTarget(std::vector<double>{0,-.785,0,-2.356,0,1.571,.785});
+    fc::Group::Plan parking;require(g.plan(parking)==moveit::core::MoveItErrorCode::SUCCESS,"Left parking plan rejected");
+    checkPlan(left_,s,parking,raised);g.setStartStateToCurrentState();
+    RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: 80 mm raise then ready; placed prism remains collision-checked");
+    execute(left_,lift,false);left_.waitAt(&up,.001,.003);execute(left_,parking.trajectory,false);left_.waitAt(nullptr);
+    resting();RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PASSED");
+  }
+  void verifyLeftParked() {
+    const auto deadline=Wall::now()+5s;
+    bool ready=false;
+    while(rclcpp::ok() && Wall::now()<deadline) {
+      {std::lock_guard<std::mutex> lock(left_park_mutex_);
+        ready=left_park_evidence_.ready(std::chrono::duration<double>(Wall::now().time_since_epoch()).count());}
+      if(ready) break;
+      resting();std::this_thread::sleep_for(50ms);
+    }
+    require(ready,"External left parking not physically verified: fresh stationary ready-state required");
+    left_.checkStartState("EXTERNALLY PARKED LEFT");resting();
+    RCLCPP_INFO(n_->get_logger(),"PRISM EXTERNAL LEFT PARK VERIFIED: fresh stationary ready-state; right actor sends no left trajectory");
+  }
+  void shelfRoute(const Scene & s,bool run,double yaw=0) {
+    const auto & start=s->getCurrentState();
+    const auto & body=start.getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front();
+    Eigen::Vector3d high=body.translation();high.z()=travel_z_;
+    Eigen::Vector3d middle(shelf_target_.x(),table_center_.y()+table_size_.y()/2+.20,travel_z_);
+    Eigen::Vector3d low=middle;low.z()=shelf_target_.z();
+    const std::array<Eigen::Vector3d,4> centers{high,middle,low,shelf_target_};
+    for(size_t i=0;i<centers.size();++i) {
+      // Shelf-front holding preserves the qualified grasp orientation. Shelf
+      // insertion will need its own orientation and clearance qualification.
+      Pose target=boxTarget(s->getCurrentState(),centers[i],i==1 ? yaw : 0.);
+      auto leg=path(right_,s,target,.06,true);
+      if(run) {
+        RCLCPP_INFO(n_->get_logger(),"RIGHT PRISM SHELF LEG %zu/4: center=(%.4f, %.4f, %.4f)",i+1,centers[i].x(),centers[i].y(),centers[i].z());
+        execute(right_,leg,true);right_.waitAt(&target,.001,.003);
+        require(s->setPlanningSceneMsg(right_.sceneSnapshot()),"Right shelf scene refresh failed");
+      } else s->setCurrentState(leg.getLastWayPoint());
+    }
+    RCLCPP_INFO(n_->get_logger(),run ? "RIGHT PRISM SHELF ROUTE EXECUTED" : "RIGHT PRISM SHELF ROUTE PREFLIGHT PASSED");
+  }
+  robot_trajectory::RobotTrajectory revalidateShelfLeg(const Scene & s,
+    const moveit_msgs::msg::RobotTrajectory & saved,const Pose & goal) {
+    const auto & start=s->getCurrentState();
+    const auto * body=start.getAttachedBody(object_id_);
+    require(body && body->getAttachedLinkName()==names_.tcp,"Held object attachment changed");
+    const auto measured=box_.fresh();
+    const auto & attached=body->getGlobalCollisionBodyTransforms().front();
+    require((fc::point(measured)-attached.translation()).norm()<.001 &&
+      fc::rotation(measured).angularDistance(Eigen::Quaterniond(attached.rotation()))<.003,
+      "Measured held object pose differs from the planning attachment");
+    robot_trajectory::RobotTrajectory leg(start.getRobotModel(),names_.group);
+    leg.setRobotTrajectoryMsg(start,saved);
+    require(leg.getWayPointCount()>1,"Saved shelf trajectory is empty");
+    const auto & end=leg.getLastWayPoint().getGlobalLinkTransform(names_.tcp);
+    require((end.translation()-fc::point(goal)).norm()<.0005 &&
+      Eigen::Quaterniond(end.rotation()).angularDistance(fc::rotation(goal))<.0015,
+      "Current shelf endpoint differs from the saved endpoint");
+    const auto & joints=leg.getGroup()->getVariableNames();
+    for(const auto & joint:joints)
+      require(std::abs(start.getVariablePosition(joint)-leg.getFirstWayPoint().getVariablePosition(joint))<.001,
+        "Current joints differ from the saved shelf start");
+    validate(s,start,names_,true);
+    for(size_t i=0;i<leg.getWayPointCount();++i) {
+      const auto & target=leg.getWayPoint(i);
+      const auto & prior=i ? leg.getWayPoint(i-1) : start;
+      validate(s,target,names_,true);
+      double delta=0.;
+      for(const auto & joint:joints)
+        delta=std::max(delta,std::abs(prior.getVariablePosition(joint)-target.getVariablePosition(joint)));
+      const int samples=std::max(i ? 1 : 2,static_cast<int>(std::ceil(delta/.005)));
+      auto state=prior;
+      for(int k=1;k<samples;++k) {
+        prior.interpolate(target,double(k)/samples,state);state.update();validate(s,state,names_,true);
+      }
+    }
+    return leg;
+  }
+  void searchRoute(const Scene & s,double height,double turn_x,double turn_y,double front_y,double yaw,
+    bool run=false,ShelfRoute * saved=nullptr) {
+    const auto box=s->getCurrentState().getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front();
+    Eigen::Vector3d high=box.translation();high.z()=height;
+    const Eigen::Vector3d turn(turn_x,turn_y,height);
+    const Eigen::Vector3d front(shelf_target_.x(),front_y,height);
+    Eigen::Vector3d low=front;low.z()=shelf_target_.z();
+    size_t index=0;
+    const auto advance=[&](const Eigen::Vector3d & center,double angle=0.) {
+      const size_t leg_index=index++;
+      const auto & state=s->getCurrentState();
+      const auto target=boxTarget(state,center,angle);
+      const auto & tcp=state.getGlobalLinkTransform(names_.tcp);
+      if((tcp.translation()-fc::point(target)).norm()<1e-6 &&
+         Eigen::Quaterniond(tcp.rotation()).angularDistance(fc::rotation(target))<1e-6) return;
+      const auto plan_start=Wall::now();
+      std::optional<robot_trajectory::RobotTrajectory> checked;
+      if(run && saved && (*saved)[leg_index]) {
+        try {
+          checked=revalidateShelfLeg(s,*(*saved)[leg_index],target);
+          RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF LEG REUSED: leg=%zu",leg_index+1);
+        } catch(const std::exception & error) {
+          RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF LEG REPLANNED: leg=%zu (%s)",leg_index+1,error.what());
+        }
+      }
+      auto leg=checked ? std::move(*checked) : path(right_,s,target,.03,true);
+      if(run) {
+        const double plan_wall=std::chrono::duration<double>(Wall::now()-plan_start).count();
+        RCLCPP_INFO(n_->get_logger(),"PRISM ENTRY LEG: center=(%.4f,%.4f,%.4f) yaw=%.0f",center.x(),center.y(),center.z(),angle*180/M_PI);
+        const auto execute_start=Wall::now();
+        execute(right_,leg,true);right_.waitAt(&target,.001,.003);
+        RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF LEG TIMING: planning_wall=%.3f s execution_wall=%.3f s trajectory_sim=%.3f s",
+          plan_wall,std::chrono::duration<double>(Wall::now()-execute_start).count(),leg.getDuration());
+        require(s->setPlanningSceneMsg(right_.sceneSnapshot()),"Prism entry scene refresh failed");
+      } else {
+        if(saved) leg.getRobotTrajectoryMsg((*saved)[leg_index].emplace());
+        s->setCurrentState(leg.getLastWayPoint());
+      }
+    };
+    advance(high);advance(turn);advance(turn,yaw);advance(front);advance(low);
+    auto inside=low;inside.y()=shelf_front_+.03;
+    probing_=true;
+    try {if(run) entering_=true;advance(inside);probing_=false;}catch(...) {probing_=false;throw;}
+  }
+  void probeInsertion() {
+    // Read-only rehearsal: never execute these candidate trajectories.
+    int accepted=0;
+    for(double yaw:{0.,M_PI/2,-M_PI/2,M_PI}) {
+      try {
+        auto s=scene(right_);probing_=true;
+        if(std::abs(yaw)>1e-6) {
+          auto rotation=path(right_,s,boxTarget(s->getCurrentState(),shelf_target_,yaw),.03,true);
+          s->setCurrentState(rotation.getLastWayPoint());
+        }
+        auto inside=shelf_target_;inside.y()=shelf_front_+.03;
+        auto entry=path(right_,s,boxTarget(s->getCurrentState(),inside),.03,true);
+        ++accepted;
+        RCLCPP_INFO(n_->get_logger(),"PRISM SHELF PROBE ACCEPTED: yaw=%.0f deg points=%zu; planning only, NOT executed",yaw*180/M_PI,entry.getWayPointCount());
+      } catch(const std::exception & e) {
+        RCLCPP_WARN(n_->get_logger(),"PRISM SHELF PROBE REJECTED: yaw=%.0f deg: %s; no insertion executed",yaw*180/M_PI,e.what());
+      }
+      probing_=false;held();
+    }
+    RCLCPP_INFO(n_->get_logger(),"PRISM SHELF PROBE COMPLETE: %d/4 paths accepted; gripper remains outside shelf; physical insertion NOT validated",accepted);
+  }
+  #include "prism_shelf_place.inc.hpp"
+  void pickup() {
+    auto & g=right_.group();right_.checkStartState("RIGHT PRISM START");hand_.command(false);
+    const std::vector<double> ready{0,-.785,0,-2.356,0,1.571,.785};
+    g.setJointValueTarget(ready);
+    right_.executePlan(fc::PlanOptions{},nullptr,[&](const fc::Group::Plan & plan){
+      auto snapshot=scene(right_);checkPlan(right_,snapshot,plan,snapshot->getCurrentState());
+      execute(right_,plan.trajectory,false);
+    });
+    right_.waitAt(nullptr);resting();
+    Pose pick,pre;bool moved=false;
+    for(const Eigen::Vector3d direction:std::vector<Eigen::Vector3d>{-Eigen::Vector3d::UnitX(),-Eigen::Vector3d::UnitY(),Eigen::Vector3d::UnitX(),Eigen::Vector3d::UnitY()}) {
+      width_=prism_test::sideGraspWidth(initial_,Eigen::Vector3d::UnitZ().cross(direction),dims_,cylinder_);
+      pick=initial_;const auto q=fc::handFrame(direction,Eigen::Vector3d::UnitZ().cross(direction));
+      pick.orientation.w=q.w();pick.orientation.x=q.x();pick.orientation.y=q.y();pick.orientation.z=q.z();
+      pre=pick;pre.position.x-=.12*direction.x();pre.position.y-=.12*direction.y();
+      bool carry_qualified=false;
+      std::vector<std::vector<double>> searched_postures;
+      const auto feasible=[&](const Scene & base,const moveit::core::RobotState & st) {
+        if(stage_!="pick" && carry_qualified) return false;
+        if(searchMode()) {
+          std::vector<double> joints;st.copyJointGroupPositions(names_.group,joints);
+          for(const auto & previous:searched_postures) {
+            double delta=0;for(size_t i=0;i<joints.size();++i) delta=std::max(delta,std::abs(previous[i]-joints[i]));
+            if(delta<.01) return false;
+          }
+          if(searched_postures.size()>=8) return false;
+          searched_postures.push_back(joints);
+        }
+        try {
+          auto s=base->diff();s->setCurrentState(st);
+          s->getAllowedCollisionMatrixNonConst().setEntry(object_id_,names_.left_finger,true);
+          s->getAllowedCollisionMatrixNonConst().setEntry(object_id_,names_.right_finger,true);
+          auto entry=path(right_,s,pick,.03);auto closed=entry.getLastWayPoint();
+          closed.setVariablePosition(names_.finger_joint_prefix+"1",width_/2);closed.setVariablePosition(names_.finger_joint_prefix+"2",width_/2);closed.update();
+          auto held_scene=s->diff();held_scene->setCurrentState(closed);
+          moveit_msgs::msg::AttachedCollisionObject a;a.link_name=names_.tcp;a.touch_links={names_.left_finger,names_.right_finger};a.object.id=object_id_;a.object.operation=a.object.ADD;
+          require(held_scene->processAttachedCollisionObjectMsg(a),"Right prism probe attachment failed");
+          Pose up=pick;up.position.z+=.04;auto lift=path(right_,held_scene,up,.02);
+          if(stage_!="pick") {
+            auto carry=held_scene->diff();carry->setCurrentState(lift.getLastWayPoint());
+            carry->getAllowedCollisionMatrixNonConst().setEntry(object_id_,"table_link",false);
+            if(searchMode()) {
+              bool found=false;
+              const auto & tcp=carry->getCurrentState().getGlobalLinkTransform(names_.tcp);
+              const auto direction=tcp.linear().col(2);
+              const double aligned=std::remainder(M_PI/2-std::atan2(direction.y(),direction.x()),2*M_PI);
+              std::vector<std::array<double,4>> profiles{{.7575,.10,.25,.65},{.8175,.10,.30,.65},{.7575,.05,.35,.72}};
+              // Near-base column: descend farther forward to avoid the elbow
+              // folding into the upper arm at the old y=.65/.72 staging points.
+              if(target_col_==2) {
+                profiles.insert(profiles.begin(),{.8175,.10,.30,.78});
+                profiles.insert(profiles.begin(),{.7575,.10,.25,.78});
+              }
+              if(cylinder_) {
+                const auto nominal=profiles;
+                for(auto & profile:profiles) profile[0]+=dims_.z()/2-.0175;
+                profiles.insert(profiles.end(),nominal.begin(),nominal.end());
+              }
+              for(const auto & profile:profiles) {
+                if(found) break;
+                for(double yaw:{aligned,0.}) {
+                  auto variant=carry->diff();
+                  try {
+                    searchRoute(variant,profile[0],profile[1],profile[2],profile[3],yaw);
+                    if(stage_=="shelf_place") probeShelfPlace(variant);
+                    found=true;selected_route_={profile[0],profile[1],profile[2],profile[3],yaw};
+                    std::vector<double> seed;st.copyJointGroupPositions(names_.group,seed);
+                    std::string values;for(double q:seed) values+=std::to_string(q)+",";
+                    RCLCPP_INFO(n_->get_logger(),"PRISM QUALIFIED PREGRASP JOINTS: %s",values.c_str());
+                    RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SEARCH QUALIFIED: height=%.4f turn=(%.2f,%.2f) front_y=%.2f yaw=%.0f width=%.0f mm; planning only; prism remains on table",profile[0],profile[1],profile[2],profile[3],yaw*180/M_PI,width_*1000);
+                    break;
+                  } catch(const std::exception & e) {
+                    probing_=false;
+                    RCLCPP_WARN(n_->get_logger(),"PRISM SHELF SEARCH candidate rejected height=%.4f turn=(%.2f,%.2f) front_y=%.2f yaw=%.0f: %s",profile[0],profile[1],profile[2],profile[3],yaw*180/M_PI,e.what());
+                  }
+                }
+              }
+              require(found,"No full carry and insertion route for this pickup posture");
+            } else shelfRoute(carry,false);
+            carry_qualified=true;
+          }
+          RCLCPP_INFO(n_->get_logger(),"RIGHT PRISM PREFLIGHT PASSED: width=%.0f mm entry=%zu lift=%zu",width_*1000,entry.getWayPointCount(),lift.getWayPointCount());return true;
+        }catch(const std::exception & e){RCLCPP_WARN(n_->get_logger(),"RIGHT PRISM PREFLIGHT rejected: %s",e.what());return false;}
+      };
+      std::vector<fc::ArmMotion::IkPosture> postures;
+      if(stage_=="shelf_place" && direction.x()<-.99) {
+        // Seeds from physically validated r3c1 entries, never unchecked goals.
+        auto base=scene(right_);const auto * group=base->getRobotModel()->getJointModelGroup(names_.group);
+        Eigen::Isometry3d target=Eigen::Isometry3d::Identity();target.translation()=fc::point(pre);target.linear()=fc::rotation(pre).toRotationMatrix();
+        for(const auto & seed:std::vector<std::vector<double>>{
+          {-.143978,-.706548,1.344282,-2.416220,-1.299416,2.326299,-.079173},
+          {.453056,-.155683,.905826,-2.403323,-1.629322,1.813321,-.028889}}) {
+          auto state=base->getCurrentState();state.setJointGroupPositions(group,seed);state.update();
+          if(!state.setFromIK(group,target,names_.tcp,.15)) continue;
+          state.update();
+          if(!state.satisfiesBounds(group) || fc::ArmMotion::jointLimitMargin(state,group)<.07 || base->isStateColliding(state)) continue;
+          if(feasible(base,state)) {std::vector<double> q;state.copyJointGroupPositions(group,q);postures.push_back({q,0});break;}
+        }
+      }
+      if(postures.empty()) postures=right_.validIks(pre,.07,"RIGHT PRISM PICK",feasible);
+      if(stage_=="shelf_search" && !postures.empty()) return;
+      for(size_t k=0;k<std::min(postures.size(),fc::ArmMotion::kPostureTries);++k) {
+        require(right_.scene().applyCollisionObject(object(initial_,.025)),"Could not inflate prism for free approach");
+        try {
+          g.setStartStateToCurrentState();g.setJointValueTarget(postures[k].joints);fc::Group::Plan plan;
+          require(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"Right free approach planning failed");
+          auto inflated=scene(right_);checkPlan(right_,inflated,plan,inflated->getCurrentState());
+          require(right_.scene().applyCollisionObject(object(initial_)),"Could not restore exact prism");
+          moved=true;execute(right_,plan.trajectory,false);right_.waitAt(&pre,.001,.003);
+          right_.setBoxCollisions({{names_.left_finger,true},{names_.right_finger,true}});
+          auto entry=path(right_,scene(right_),pick,.03);execute(right_,entry,false);right_.waitAt(&pick,.0005,.003);
+          return;
+        }catch(const std::exception & e) {
+          right_.scene().applyCollisionObject(object(initial_));if(moved) throw;
+          RCLCPP_WARN(n_->get_logger(),"RIGHT PRISM FREE APPROACH rejected: %s",e.what());
+        }
+      }
+    }
+    throw std::runtime_error("No qualified right prism pickup approach");
+  }
+public:
+  explicit RightPick(rclcpp::Node::SharedPtr n):n_(n),box_(n,.04,.05),contacts_(n,names_,policy()),
+    right_(n,names_,fc::MotionProfile{}),left_(n,left_names_,fc::MotionProfile{}),hand_(n) {
+    if(!n->has_parameter("external_left_parking")) n->declare_parameter("external_left_parking",false);
+    external_left_parking_=n->get_parameter("external_left_parking").as_bool();
+    if(!n->has_parameter("waiting_left_object")) n->declare_parameter("waiting_left_object",std::string(""));
+    waiting_left_object_=n->get_parameter("waiting_left_object").as_string();
+    if(!n->has_parameter("return_after_clearance")) n->declare_parameter("return_after_clearance",false);
+    return_after_clearance_=n->get_parameter("return_after_clearance").as_bool();
+    require(!return_after_clearance_ || !waiting_left_object_.empty(),
+      "Clearance return requires another left task");
+    require(waiting_left_object_.empty() || (external_left_parking_ && waiting_left_object_!=object_id_),
+      "Table clearance requires distinct right and waiting left objects");
+    left_park_sub_=n->create_subscription<sensor_msgs::msg::JointState>("/joint_states",rclcpp::SensorDataQoS(),
+      [this](sensor_msgs::msg::JointState::ConstSharedPtr message) {
+        std::array<double,7> q{},velocity{};
+        for(size_t i=0;i<7;++i) {
+          const auto name="left_fr3v2_joint"+std::to_string(i+1);
+          auto it=std::find(message->name.begin(),message->name.end(),name);
+          if(it==message->name.end()) return;
+          const size_t index=std::distance(message->name.begin(),it);
+          if(index>=message->position.size() || index>=message->velocity.size()) return;
+          q[i]=message->position[index];velocity[i]=message->velocity[index];
+        }
+        const int64_t stamp=int64_t(message->header.stamp.sec)*1000000000+message->header.stamp.nanosec;
+        std::lock_guard<std::mutex> lock(left_park_mutex_);
+        left_park_evidence_.observe(q,velocity,stamp,std::chrono::duration<double>(Wall::now().time_since_epoch()).count());
+      });
+    const auto p=n->get_parameter("place_center").as_double_array();require(p.size()==3,"Missing prism placement geometry");expected_={p[0],p[1],p[2]};
+    surface_=n->get_parameter("place_surface").as_double();contacts_.setGazeboZOffset(.05);
+    stage_=n->get_parameter("right_stage").as_string();require(stage_=="pick" || stage_=="shelf_hold" || stage_=="shelf_probe" || stage_=="shelf_search" || stage_=="shelf_entry" || stage_=="shelf_place","Invalid right prism stage");
+    if(!n->has_parameter("reuse_checked_shelf_route")) n->declare_parameter("reuse_checked_shelf_route",false);
+    reuse_checked_shelf_route_=n->get_parameter("reuse_checked_shelf_route").as_bool();
+    if(!n->has_parameter("object_shape")) n->declare_parameter("object_shape",std::string("cuboid"));
+    const auto shape=n->get_parameter("object_shape").as_string();
+    const auto dims=n->get_parameter("object_dimensions").as_double_array();
+    cylinder_=shape=="cylinder";
+    require(prism_test::isSupportedBox(shape,dims) ||
+      (cylinder_ && (stage_=="pick" || searchMode()) && dims==std::vector<double>({.04,.04,.06})),
+      "Unsupported right object geometry or stage");
+    dims_=Eigen::Vector3d(dims[0],dims[1],dims[2]);
+    const auto vector=[&](const char * name) {const auto a=n->get_parameter(name).as_double_array();require(a.size()==3,"Invalid right shelf geometry");return Eigen::Vector3d(a[0],a[1],a[2]);};
+    table_center_=vector("carry_table_center");table_size_=vector("carry_table_size");travel_z_=vector("carry_target").z();
+    shelf_target_=vector("right_shelf_target");shelf_front_=n->get_parameter("right_shelf_front_y").as_double();
+    target_row_=n->get_parameter("target_row").as_int();target_col_=n->get_parameter("target_col").as_int();
+    const auto env=n->get_parameter("carry_environment_boxes").as_double_array();require(!env.empty() && env.size()%6==0,"Invalid right carry environment");
+    for(size_t i=0;i<env.size();i+=6) environment_.push_back({env[i],env[i+1],env[i+2],env[i+3],env[i+4],env[i+5]});
+    contacts_.addSurface("TABLE","/placement/table_contacts","table_top_collision_pedestal",true);
+    if(stage_=="shelf_place") {
+      shelf_surface_=n_->get_parameter("right_shelf_surface").as_double();
+      seat_goal_=shelf_target_;seat_goal_.y()=shelf_front_+.03;seat_goal_.z()=shelf_surface_+dims_.z()/2;
+      int boards=0;for(const auto & b:environment_) if(b[1]>shelf_front_ && b[3]>.5 && b[4]>.3 && std::abs(b[2]+b[5]/2-shelf_surface_)<1e-6) {support_board_=b;++boards;}
+      require(boards==1,"Selected shelf support board geometry ambiguous");
+      fc::ContactPolicy p;p.support_collision=n_->get_parameter("right_support_collision").as_string();p.seat_allows_support_only=true;
+      shelf_contacts_=std::make_unique<fc::ContactMonitor>(n_,names_,p);shelf_contacts_->setGazeboZOffset(.05);
+      shelf_contacts_->addSurface("SHELF","/compartment/shelf2_contacts",p.support_collision,true);
+    }
+
+  }
+  void run(bool parking_only=false) {
+    RCLCPP_INFO(n_->get_logger(),"PRISM OBJECT BINDING: id=%s pose=%s contacts=%s",binding_.id.c_str(),binding_.pose_topic.c_str(),binding_.contact_topic.c_str());
+    RCLCPP_INFO(n_->get_logger(),"RIGHT OBJECT PICK BASE: %s; %s %.0fx%.0fx%.0f mm; measured pose, friction grasp, no weld",
+      FR3_CORE_REVISION,cylinder_ ? "CYLINDER" : "BOX",dims_.x()*1000,dims_.y()*1000,dims_.z()*1000);
+    require(fc::waitForControllers(n_,{"arm_1_controller","arm_2_controller","right_gripper_controller","right_gripper_finger2_controller"},90s),"Right pickup controllers unavailable");
+    right_.connect();left_.connect();
+    right_.setCarryLinearLimit(.10);
+    for(fc::ArmMotion * m:{&right_,&left_}) {
+      m->group().setEndEffectorLink(m->tcp());m->group().setPoseReferenceFrame("world");m->group().setPlanningTime(10);m->group().setNumPlanningAttempts(3);
+      m->group().setMaxVelocityScalingFactor(.15);m->group().setMaxAccelerationScalingFactor(.1);
+      require(m->group().startStateMonitor(15),"Right handoff state monitor unavailable");
+    }
+    require(right_.scene().getAttachedObjects({object_id_}).empty(),"Left prism still attached in planning scene");
+    initial_=box_.stable();require((fc::point(initial_)-expected_).norm()<.003,"Physical prism not at verified placement location");
+    const auto deadline=Wall::now()+5s;while(!support() && Wall::now()<deadline) std::this_thread::sleep_for(100ms);
+    resting();require(right_.scene().applyCollisionObject(object(initial_)),"Right exact prism scene update failed");
+    right_.setBoxCollisions({{"table_link",true},{left_names_.left_finger,false},{left_names_.right_finger,false},{left_names_.hand,false},
+      {names_.left_finger,false},{names_.right_finger,false},{names_.hand,false}});
+    if(parking_only) {parkLeft();verifyLeftParked();return;}
+    if(!waiting_left_object_.empty()) {
+      const auto observed=scene(right_);
+      const auto & state=observed->getCurrentState();
+      const auto *body=state.getAttachedBody(waiting_left_object_);
+      require(body && body->getAttachedLinkName()==left_names_.tcp,"Missing waiting left prism attachment");
+      state.copyJointGroupPositions(left_names_.group,waiting_left_joints_);
+      state.copyJointGroupPositions(names_.group,clearance_start_joints_);
+      require(waiting_left_joints_.size()==7,"Missing waiting left joints");
+      left_.checkStartState("LEFT HOLD DURING TABLE CLEARANCE");
+      RCLCPP_INFO(n_->get_logger(),"RIGHT TABLE CLEARANCE START: left prism remains attached and left arm stays stationary");
+    } else if(external_left_parking_) verifyLeftParked();else parkLeft();
+    pickup();resting();
+    if(stage_=="shelf_search") { RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SEARCH COMPLETE: qualified full route; no right grasp or insertion executed");return;}
+    RCLCPP_INFO(n_->get_logger(),"RIGHT PRISM CLOSE: projected width=%.0f mm",width_*1000);hand_.command(true,width_);
+    const auto grasped=box_.stable();require((fc::point(grasped)-fc::point(initial_)).norm()<.002,"Prism moved excessively during right closure");
+    require(contacts_.fingersFresh(1s),"Right two-finger contact not verified");
+    const auto tcp=right_.group().getCurrentPose().pose;relative_=fc::rotation(tcp).inverse()*(fc::point(grasped)-fc::point(tcp));relative_q_=fc::rotation(tcp).inverse()*fc::rotation(grasped);
+    require(right_.scene().applyCollisionObject(object(grasped)),"Right measured prism scene update failed");
+    right_.group().attachObject(object_id_,names_.tcp,{names_.left_finger,names_.right_finger});
+    const auto attach_end=Wall::now()+5s;
+    while(right_.scene().getAttachedObjects({object_id_}).empty() && Wall::now()<attach_end) std::this_thread::sleep_for(100ms);
+    require(!right_.scene().getAttachedObjects({object_id_}).empty(),"Right planning attachment unavailable");
+    Pose up=tcp;up.position.z+=.04;auto lift=path(right_,scene(right_),up,.02);execute(right_,lift,true);right_.waitAt(&up,.001,.003);
+    const auto lifted=box_.stable();const double rise=lifted.position.z-initial_.position.z;
+    require(std::abs(rise-.04)<.005 && (fc::point(lifted)-fc::point(initial_)).head<2>().norm()<.005,"Right physical prism did not follow 40 mm lift");
+    right_.setBoxCollisions({{"table_link",false}});right_.checkStartState("RIGHT PRISM LIFTED");
+    const auto start=n_->now();const auto wall=Wall::now();
+    while((n_->now()-start).seconds()<3) {require(rclcpp::ok() && Wall::now()-wall<30s,"Right prism hold clock timeout");held();std::this_thread::sleep_for(100ms);}
+    RCLCPP_INFO(n_->get_logger(),"PRISM RIGHT PICK HOLD PASSED: width=%.0f mm lift=%.3f mm hold=3 sim s max_drift=%.3f mm max_angle=%.3f deg; right gripper stays closed; inventory unchanged",width_*1000,rise*1000,drift_*1000,angle_*180/M_PI);
+    if(stage_=="pick") return;
+    if(stage_=="shelf_entry" || stage_=="shelf_place") {
+      transfer_=true;held();
+      const auto & r=selected_route_;
+      // The path validator enforces the complete oriented prism's 30 mm
+      // shelf-front clearance; this is only a selected-route sanity check.
+      require(r[0]>.7 && r[3]<shelf_front_-.03,"No qualified entry route selected");
+      ShelfRoute saved;
+      auto * route=reuse_checked_shelf_route_ ? &saved : nullptr;
+      const auto recheck_start=Wall::now();
+      searchRoute(scene(right_),r[0],r[1],r[2],r[3],r[4],false,route);
+      RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF ROUTE RECHECK: wall=%.3f s",
+        std::chrono::duration<double>(Wall::now()-recheck_start).count());
+      searchRoute(scene(right_),r[0],r[1],r[2],r[3],r[4],true,route);
+      const auto begin=n_->now();const auto deadline=Wall::now()+30s;
+      while((n_->now()-begin).seconds()<3) {require(Wall::now()<deadline && rclcpp::ok(),"Prism entry hold clock timeout");held();std::this_thread::sleep_for(100ms);}
+      auto target=shelf_target_;target.y()=shelf_front_+.03;
+      const auto final=box_.stable();const double error=(fc::point(final)-target).norm();
+      require(error<.003,"Prism entry endpoint physical error");
+      RCLCPP_INFO(n_->get_logger(),"PRISM SHELF ENTRY HOLD PASSED: r%dc%d center_error=%.3f mm max_drift=%.3f mm max_angle=%.3f deg hold=3 sim s final=(%.5f,%.5f,%.5f); gripper closed; placement NOT performed; inventory unchanged",target_row_,target_col_,error*1000,drift_*1000,angle_*180/M_PI,final.position.x,final.position.y,final.position.z);
+      if(stage_=="shelf_place") {
+        placeShelf();
+        if(return_after_clearance_) returnAfterClearance();
+      }
+      return;
+    }
+
+    transfer_=true;held();shelfRoute(scene(right_),true);
+    const auto hold_start=n_->now();const auto hold_wall=Wall::now();
+    while((n_->now()-hold_start).seconds()<3) {require(rclcpp::ok() && Wall::now()-hold_wall<30s,"Right shelf hold clock timeout");held();std::this_thread::sleep_for(100ms);}
+    const auto final=box_.stable();const double error=(fc::point(final)-shelf_target_).norm();
+    const double half_y=(fc::rotation(final).toRotationMatrix().row(1).cwiseAbs()*dims_)(0)/2;
+    const double clearance=shelf_front_-final.position.y-half_y;
+    require(error<.003 && clearance>.03 && std::isfinite(min_table_bottom_),"Right prism did not reach qualified shelf-front hold");
+    RCLCPP_INFO(n_->get_logger(),"PRISM RIGHT SHELF HOLD PASSED: r%dc%d center_error=%.3f mm front_clearance=%.3f mm hold=3 sim s max_drift=%.3f mm max_angle=%.3f deg min_bottom_over_table=%.4f m final=(%.5f, %.5f, %.5f); gripper stays closed; inventory unchanged",
+      target_row_,target_col_,error*1000,clearance*1000,drift_*1000,angle_*180/M_PI,min_table_bottom_,final.position.x,final.position.y,final.position.z);
+    if(stage_=="shelf_probe") probeInsertion();
+  }
+};
+
+int main(int argc,char **argv) {
+  rclcpp::init(argc,argv);int code=0;
+  auto n=std::make_shared<rclcpp::Node>("prism_right_pick",rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true));
+  rclcpp::executors::MultiThreadedExecutor executor;executor.add_node(n);std::thread spin([&]{executor.spin();});
+  std::unique_ptr<RightPick> test;
+  try{test=std::make_unique<RightPick>(n);
+#ifdef PRISM_LEFT_PARK_ACTOR
+    test->run(true);
+#else
+    test->run();
+#endif
+  }
+  catch(const std::exception &e){RCLCPP_ERROR(n->get_logger(),"PRISM RIGHT PICK TEST FAILED: %s",e.what());code=1;}
+  executor.cancel();spin.join();test.reset();rclcpp::shutdown();return code;
+}
