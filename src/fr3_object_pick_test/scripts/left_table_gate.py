@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Coordinator for a sequential experiment: no robot trajectory commands."""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from ament_index_python.packages import get_package_share_directory
+from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import JointState
+from moveit_msgs.msg import PlanningSceneComponents
+from moveit_msgs.srv import GetPlanningScene
+from std_srvs.srv import Trigger
+sys.path.insert(0, str(Path(get_package_share_directory('fr3_object_pick_test'))/'launch'))
+from table_gate_policy import validate_gate, validate_stationary
+
+
+def main():
+    parser=argparse.ArgumentParser();parser.add_argument('--manifest',required=True)
+    args,ros_args=parser.parse_known_args();rclpy.init(args=ros_args)
+    node=Node('left_table_gate',automatically_declare_parameters_from_overrides=True)
+    code=1
+    try:
+        manifest=json.loads(Path(args.manifest).read_text())
+        if not manifest['service'].startswith('/prism_queue/session_'):
+            raise ValueError('Session-scoped gate service required')
+        poses,received,stamps={},{},{}
+        joint_samples={'left':[],'right':[]}
+        joint_stamp={'left':-1,'right':-1}
+        def pose(key,msg):
+            stamp=msg.header.stamp.sec*1000000000+msg.header.stamp.nanosec
+            if stamp <= stamps.get(key,-1):return
+            stamps[key]=stamp;p=msg.pose.position;q=msg.pose.orientation
+            poses[key]=([p.x,p.y,p.z-.05],[q.x,q.y,q.z,q.w]);received[key]=time.monotonic()
+        def joints(msg, arm):
+            stamp=msg.header.stamp.sec*1000000000+msg.header.stamp.nanosec
+            if stamp<=joint_stamp[arm]:return
+            names=[f'{arm}_fr3v2_joint{i+1}' for i in range(7)]
+            if any(name not in msg.name for name in names):return
+            indices=[msg.name.index(name) for name in names]
+            if any(i>=len(msg.position) or i>=len(msg.velocity) for i in indices):return
+            joint_stamp[arm]=stamp;now=time.monotonic()
+            samples=joint_samples[arm]
+            samples.append((now,[msg.position[i] for i in indices],[msg.velocity[i] for i in indices]))
+            while samples and now-samples[0][0]>1:samples.pop(0)
+        subscriptions=[node.create_subscription(PoseStamped,r['pose_topic'],lambda m,k=r['object_id']:pose(k,m),qos_profile_sensor_data) for r in manifest['objects']]
+        def observe_joints(msg):
+            joints(msg,'right')
+            if manifest.get('clearance_object'):
+                joints(msg,'left')
+        subscriptions.append(node.create_subscription(JointState,'/joint_states',observe_joints,qos_profile_sensor_data))
+        gate=node.create_client(Trigger,manifest['service']);scene=node.create_client(GetPlanningScene,'/get_planning_scene')
+        deadline=time.monotonic()+600
+        def wait(predicate):
+            while rclpy.ok() and time.monotonic()<deadline:
+                rclpy.spin_once(node,timeout_sec=.05)
+                if predicate():return
+            raise RuntimeError('Left-stage coordinator timeout')
+        wait(lambda:gate.service_is_ready() and scene.service_is_ready())
+        node.get_logger().info('LEFT TABLE GATE HOLD CHECK: source stage ready; observing held prism and idle right arm')
+        # Let the left process exercise its live grasp monitor before granting.
+        start=time.monotonic();wait(lambda:time.monotonic()-start>=3)
+        request=GetPlanningScene.Request()
+        request.components.components=PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS | PlanningSceneComponents.WORLD_OBJECT_NAMES
+        future=scene.call_async(request);wait(future.done);snapshot=future.result().scene
+        attached=[(o.object.id,o.link_name) for o in snapshot.robot_state.attached_collision_objects]
+        world_ids={o.id for o in snapshot.world.collision_objects}
+        clearance_object=manifest.get('clearance_object')
+        now=time.monotonic()
+        validate_gate(manifest,poses,received,joint_samples['right'],attached,world_ids,now,
+                      expected_table_object=clearance_object)
+        if clearance_object:
+            validate_stationary(joint_samples['left'],now,'left')
+            node.get_logger().info('LEFT HOLD VERIFIED FOR TABLE CLEARANCE')
+            code=0
+            return code
+        future=gate.call_async(Trigger.Request());wait(future.done)
+        if not future.result().success:raise RuntimeError('Left actor rejected table permit: '+future.result().message)
+        node.get_logger().info('LEFT TABLE GATE PASSED: selected prism held outside shared area; idle objects verified; right arm stationary; one-shot continuation granted')
+        code=0
+    except Exception as error:
+        node.get_logger().error('LEFT TABLE GATE FAILED: '+str(error))
+    finally:
+        node.destroy_node()
+        if rclpy.ok():rclpy.shutdown()
+    return code
+
+
+if __name__=='__main__':raise SystemExit(main())

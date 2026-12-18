@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.16)
+project(fr3_object_pick_test)
+find_package(ament_cmake REQUIRED)
+set(DEPS rclcpp rclcpp_action control_msgs controller_manager_msgs sensor_msgs shape_msgs
+  ros_gz_interfaces moveit_ros_planning_interface moveit_core moveit_msgs geometry_msgs
+  geometric_shapes std_msgs std_srvs)
+foreach(dep ${DEPS})
+  find_package(${dep} REQUIRED)
+endforeach()
+set(FR3_CORE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../fr3_cooperative_control" CACHE PATH "Read-only shared motion source")
+set(FR3_CORE_REVISION "working_tree" CACHE STRING "Revision of the shared source")
+add_library(prism_motion STATIC
+  motion_compat/src/arm_motion.cpp
+  motion_compat/src/box_tracker.cpp
+  motion_compat/src/contact_monitor.cpp)
+target_compile_features(prism_motion PUBLIC cxx_std_17)
+target_include_directories(prism_motion PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/motion_compat/include ${FR3_CORE_SOURCE_DIR}/include)
+ament_target_dependencies(prism_motion ${DEPS})
+add_executable(prism_pick_test src/prism_pick_test.cpp)
+add_executable(prism_timing_check test/timing_check.cpp)
+add_executable(prism_right_pick src/prism_right_pick.cpp)
+add_executable(prism_left_park src/prism_right_pick.cpp)
+target_compile_definitions(prism_left_park PRIVATE PRISM_LEFT_PARK_ACTOR=1 FR3_CORE_REVISION="${FR3_CORE_REVISION}")
+add_executable(prism_left_park_evidence_check test/left_park_evidence_check.cpp)
+find_package(Threads REQUIRED)
+add_executable(prism_table_gate_latch_check test/table_gate_latch_check.cpp)
+target_link_libraries(prism_table_gate_latch_check PRIVATE Threads::Threads)
+target_compile_features(prism_left_park_evidence_check PRIVATE cxx_std_17)
+add_executable(prism_object_binding_check test/object_binding_check.cpp)
+foreach(target prism_pick_test prism_timing_check prism_right_pick prism_left_park prism_object_binding_check)
+  target_link_libraries(${target} prism_motion)
+  ament_target_dependencies(${target} ${DEPS})
+endforeach()
+target_compile_definitions(prism_pick_test PRIVATE FR3_CORE_REVISION="${FR3_CORE_REVISION}")
+target_compile_definitions(prism_right_pick PRIVATE FR3_CORE_REVISION="${FR3_CORE_REVISION}")
+install(TARGETS prism_pick_test prism_timing_check prism_right_pick prism_left_park prism_left_park_evidence_check prism_table_gate_latch_check prism_object_binding_check DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
+install(FILES README.md DESTINATION share/${PROJECT_NAME})
+install(FILES motion_compat/README.md motion_compat/reference_sha256.json
+  DESTINATION share/${PROJECT_NAME}/motion_compat)
+install(PROGRAMS scripts/queue_scene_verify.py scripts/left_table_gate.py DESTINATION lib/${PROJECT_NAME})
+ament_package()

@@ -1,0 +1,140 @@
+"""Run prepared menu tasks and commit verified Gazebo results."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+from uuid import uuid4
+
+from .inventory import Inventory, InventoryError
+from .objects import transfer_profile
+from .storage import write_json
+
+
+LAUNCH_TOKEN = 'FR3_GAZEBO_LAUNCH_TOKEN'
+
+
+def detached_launch_processes(token):
+    # The Gazebo GUI and server can create new process groups under ROS launch.
+    marker = f'{LAUNCH_TOKEN}={token}'.encode()
+    for entry in Path('/proc').iterdir():
+        if entry.name.isdecimal():
+            try:
+                if marker in (entry / 'environ').read_bytes().split(b'\0'):
+                    yield int(entry.name)
+            except OSError:
+                continue
+
+
+def stop_detached_launch_processes(token):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        processes = list(detached_launch_processes(token))
+        if not processes:
+            return
+        for pid in processes:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                continue
+        for _ in range(15):
+            if not any(detached_launch_processes(token)):
+                return
+            time.sleep(.1)
+
+
+def stop_launch_group(group):
+    # ROS launch can exit after stopping the Gazebo wrapper while its server lives on.
+    try:
+        os.killpg(group, signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            os.killpg(group, 0)
+            time.sleep(.1)
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+
+
+def launch_simulation(command):
+    token = uuid4().hex
+    with subprocess.Popen(command, start_new_session=True, env={**os.environ, LAUNCH_TOKEN: token}) as launch:
+        try:
+            return launch.wait()
+        except KeyboardInterrupt:
+            try:
+                os.killpg(launch.pid, signal.SIGINT)
+                launch.wait(timeout=12)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+            raise
+        finally:
+            stop_launch_group(launch.pid)
+            stop_detached_launch_processes(token)
+
+
+def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False):
+    original = store.read()
+    if original.data['needs_reconciliation'] or any(
+            item['status'] == 'running' for item in original.data['tasks']):
+        raise InventoryError('Önce raf kaydının fiziksel durumu doğrulanmalı.')
+    tasks = [item for item in original.data['tasks'] if item['status'] == 'prepared' and
+             (task_id is None or item['id'] == task_id)]
+    if not tasks:
+        raise InventoryError('Seçilen görev hazır durumda değil.' if task_id is not None else 'Hazır görev yok.')
+    steps = []
+    for task in tasks:
+        spec = original.data['objects'][task['object_id']]
+        try:
+            profile = transfer_profile(spec)
+        except ValueError as error:
+            raise InventoryError(f"{spec['label']}: {error}") from error
+        steps.append((task, spec['label'], profile))
+    expected_tasks = [{key: task[key] for key in ('id', 'object_id', 'source', 'target')}
+                      | {'object_profile': profile} for task, _, profile in steps]
+
+    runs = store.path.parent / 'simulation_runs'
+    runs.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=runs, prefix='transfer_'))
+    snapshot, report = folder / 'input.json', folder / 'report.json'
+    write_json(snapshot, original.data)
+    digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    for task, label, profile in steps:
+        print(f"Gazebo görevi: {label} ({profile}) {task['source']} → {task['target']}", flush=True)
+    print(f'Sonuç kaydı: {report}', flush=True)
+    returncode = launch_simulation([
+        'ros2', 'launch', 'fr3_object_pick_test', 'prism_queue_sequential.launch.py',
+        f'state:={snapshot}', f'report:={report}',
+        *([f'task_id:={task_id}'] if task_id is not None else []),
+        'shutdown_on_success:=true', f'headless:={str(headless).lower()}',
+        f'reuse_checked_shelf_route:={str(reuse_shelf_route).lower()}',
+    ])
+    if not report.exists():
+        raise InventoryError('Gazebo doğrulaması başlamadı. Ayrıntı için yukarıdaki başlatma çıktısına bak.')
+    try:
+        status = json.loads(report.read_text(encoding='utf-8'))
+        final = json.loads(report.with_suffix('.state.json').read_text(encoding='utf-8'))
+        if (returncode or status['status'] != 'succeeded' or status['completed'] != len(tasks) or
+                status['input_sha256'] != digest or status['tasks'] != expected_tasks or
+                status.get('reuse_checked_shelf_route', False) != reuse_shelf_route):
+            raise ValueError(status.get('failure') or 'Başarı doğrulanamadı')
+        verified = Inventory(original.data)
+        session = status['session_id']
+        for task in tasks:
+            verified.start(task['id'], session)
+            verified.succeed(task['id'], session, source_empty=True, target_object_id=task['object_id'])
+        if final != verified.data:
+            raise ValueError('Sahne sonucu beklenen nesne ve bölmelerle uyuşmuyor')
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise InventoryError(f'Simülasyon sonucu raf kaydına alınamadı ({error}). Rapor: {report}') from error
+
+    def commit(current):
+        if current.data != original.data:
+            raise InventoryError(f'Raf kaydı koşu sırasında değişti. Doğrulanan simülasyon sonucu: {report}')
+        current.data = verified.data
+
+    store.update(commit)
+    for task in tasks:
+        print(f"Aktarım doğrulandı. {task['source']} boş, {task['target']} dolu.")

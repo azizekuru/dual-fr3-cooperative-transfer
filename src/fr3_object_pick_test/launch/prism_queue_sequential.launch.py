@@ -1,0 +1,285 @@
+"""One Gazebo session, arbitrary prepared prism queue, sequential arm stages."""
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from ament_index_python.packages import get_package_share_directory, get_package_prefix
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, RegisterEventHandler, LogInfo, EmitEvent
+from launch.event_handlers import OnProcessExit, OnProcessStart, OnShutdown
+from launch.events import Shutdown
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, EnvironmentVariable
+from launch_ros.actions import Node
+from fr3_task_interface.storage import write_json
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from prism_scene import carry_parameters, cell_center, generate, legacy_module
+from prism_identity import object_binding
+from prism_queue_scene import queue_inventory, scene_objects, object_model
+
+
+def setup(context):
+    legacy = legacy_module();legacy.refuse_running_simulation()
+    source = Path(LaunchConfiguration('state').perform(context)).expanduser().resolve()
+    report = Path(LaunchConfiguration('report').perform(context)).expanduser().resolve()
+    final_state = report.with_suffix('.state.json')
+    if report.suffix != '.json' or report.exists() or final_state.exists() or source in (report,final_state):
+        raise ValueError('Choose a new .json report path, distinct from the input inventory.')
+    task_id = LaunchConfiguration('task_id').perform(context)
+    source_bytes = source.read_bytes();inventory,tasks = queue_inventory(json.loads(source_bytes), task_id)
+    shutdown_on_success = LaunchConfiguration('shutdown_on_success').perform(context) == 'true'
+    reuse_shelf_route = LaunchConfiguration('reuse_checked_shelf_route').perform(context) == 'true'
+    headless = LaunchConfiguration('headless').perform(context) == 'true'
+    coordinated_parking = LaunchConfiguration('coordinated_parking').perform(context) == 'true'
+    staged_left = LaunchConfiguration('staged_left').perform(context) == 'true'
+    defer_table_plan = LaunchConfiguration('defer_table_plan').perform(context) == 'true'
+    occupied_table_probe = LaunchConfiguration('occupied_table_probe').perform(context) == 'true'
+    clear_occupied_table = LaunchConfiguration('clear_occupied_table').perform(context) == 'true'
+    if staged_left and not coordinated_parking:
+        raise ValueError('staged_left requires coordinated_parking:=true')
+    if defer_table_plan and not staged_left:
+        raise ValueError('defer_table_plan requires staged_left:=true')
+    if occupied_table_probe and (not defer_table_plan or len(tasks) != 1):
+        raise ValueError('occupied_table_probe requires deferred planning and exactly one prepared task')
+    if clear_occupied_table and not occupied_table_probe:
+        raise ValueError('clear_occupied_table requires occupied_table_probe:=true')
+    if occupied_table_probe and tasks[0]['object_profile'] != 'prism60':
+        raise ValueError('The occupied-table fixture experiment requires a prism task.')
+    session = uuid.uuid4().hex;start = time.monotonic()
+    status = {'mode':'sequential_single_session','session_id':session,'status':'starting',
+              'task_count':len(tasks),'completed':0,'stage_events':[],
+              'tasks':[{key:t[key] for key in ('id','object_id','object_profile','source','target')} for t in tasks],
+              'input_sha256':hashlib.sha256(source_bytes).hexdigest()}
+    status['coordinated_parking'] = coordinated_parking
+    status['staged_left'] = staged_left
+    status.update(defer_table_plan=defer_table_plan,occupied_table_probe=occupied_table_probe)
+    status['clear_occupied_table'] = clear_occupied_table
+    status['reuse_checked_shelf_route'] = reuse_shelf_route
+    def persist():
+        status['elapsed_s'] = round(time.monotonic()-start,3)
+        write_json(report,status);write_json(final_state,inventory.data)
+    first = tasks[0]
+    moveit,_,folder,robot,world,_,_,_ = generate(int(first['source'][3]),int(first['source'][5]),int(first['target'][3]),int(first['target'][5]),first['object_id'],first['object_profile'])
+    cfg = legacy.workcell_layout.shelf_config(legacy.compartment.load_config(get_package_share_directory('fr3_cooperative_control')),dict(legacy.workcell_layout.U_CELL))
+    records = scene_objects(inventory.data,cfg)
+    geometry=carry_parameters(legacy,moveit.robot_description['robot_description'],dict(legacy.workcell_layout.U_CELL))
+    clearance_target = None
+    if occupied_table_probe:
+        from fr3_task_interface.objects import definition
+        fixture='occupied_table_fixture'
+        if fixture in inventory.data['objects']:
+            raise ValueError('Fixture ID collides with inventory')
+        binding=object_binding(fixture)
+        records.append({'object_id':fixture,'cell':'table_fixture','spec':definition('prism60'),
+            'center':geometry['place_center'],'surface':geometry['place_surface'],'shelf_link':'table_link',
+            'yaw':-math.pi/2 if clear_occupied_table else 0.0,
+            'pose_topic':binding['object_pose_topic'],'contact_topic':binding['object_contact_topic']})
+        if clear_occupied_table:
+            clearance_target = next((cell for cell in ('s2r3c2','s2r3c1')
+                if cell != first['target'] and inventory.data['cells'][cell]['state'] == 'empty'),None)
+            if clearance_target is None:
+                raise ValueError('Table clearance needs a free row 3 target distinct from the queued target')
+            status['clearance_target'] = clearance_target
+    template = Path(get_package_share_directory('franka_gazebo_bringup'))/'models/target_box/model.sdf'
+    library = os.path.join(get_package_prefix('moveit_ros_move_group'),'lib','libmoveit_move_group_default_capabilities.so')
+    env = {'LD_PRELOAD':[library,' ',EnvironmentVariable('LD_PRELOAD',default_value='')]} if os.path.isfile(library) else {}
+    bringup = get_package_share_directory('franka_gazebo_bringup')
+    actions = [LogInfo(msg=f'SEQUENTIAL QUEUE START: session={session} tasks={len(tasks)} objects={len(records)}; one Gazebo session'),
+        IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(bringup,'launch/gazebo_fr3_duo_example.launch.py')),
+            launch_arguments={'rviz':'false','world':str(world),'robot_description_file':robot,'shelf2_y':'1.25','box_weld':'false','gz_args':'-r -s' if headless else '-r'}.items()),
+        Node(package='moveit_ros_move_group',executable='move_group',output='screen',additional_env=env,
+             parameters=[moveit.to_dict(),{'use_sim_time':True,'trajectory_execution.allowed_execution_duration_scaling':15.,'trajectory_execution.allowed_goal_duration_margin':30.}])]
+    bridge_args = ['/compartment/shelf2_contacts@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts',
+        '/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/table_contacts/contact@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts']
+    remaps = [('/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/table_contacts/contact','/placement/table_contacts')]
+    for record in records:
+        binding = object_binding(record['object_id']);model_file = folder/(record['object_id']+'.sdf')
+        ET.ElementTree(object_model(template,record)).write(model_file)
+        center = record['center']
+        actions.append(Node(package='ros_gz_sim',executable='create',name='spawn_'+record['object_id'],output='screen',
+            arguments=['-world','empty','-name',record['object_id'],'-allow_renaming','false','-file',str(model_file),
+                       '-x',str(center[0]),'-y',str(center[1]),'-z',str(center[2]+.051),
+                       '-Y',str(record.get('yaw',0.0))]))
+        bridge_args += [binding['gazebo_pose_topic']+'@geometry_msgs/msg/PoseStamped[gz.msgs.Pose',
+                        binding['gazebo_contact_topic']+'@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts']
+        remaps += [(binding['gazebo_pose_topic'],binding['object_pose_topic']),
+                   (binding['gazebo_contact_topic'],binding['object_contact_topic'])]
+    actions.append(Node(package='ros_gz_bridge',executable='parameter_bridge',output='screen',arguments=bridge_args,remappings=remaps))
+    expected = {r['object_id']:r for r in records}
+    left_nodes,right_nodes,park_nodes = [],[],[]
+    stage_starts = {}
+    gate_services = [f'/prism_queue/session_{session}/task_{i}/continue_to_table' for i in range(len(tasks))]
+    gate_passed = set()
+    def measure_start(node, stage, index):
+        def mark_start(event, context):
+            stage_starts[stage, index] = time.monotonic()
+            return []
+        return RegisterEventHandler(OnProcessStart(target_action=node, on_start=mark_start))
+
+    def record_stage(stage, index, event):
+        key = 'after_task' if stage == 'verify' else 'task'
+        record = {'stage':stage,key:index,'exit_code':event.returncode}
+        began = stage_starts.pop((stage, index), None)
+        if began is not None:
+            record['wall_s'] = round(time.monotonic()-began, 3)
+        status['stage_events'].append(record)
+
+    for index,task in enumerate(tasks):
+        _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
+        left_nodes.append(Node(package='fr3_object_pick_test',executable='prism_pick_test',name=f'queue_left_{index}',output='screen',
+            parameters=params+[{'source_center':center,'support_z':surface,'stage':'table_place','force_timing_fallback':False,
+                                'pause_before_table':staged_left,'defer_table_plan':defer_table_plan,
+                                'table_wait_seconds':480 if clear_occupied_table else 60,
+                                'table_gate_service':gate_services[index]}]))
+        right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
+            parameters=params+[{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
+                                'reuse_checked_shelf_route':reuse_shelf_route}]))
+        park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
+            parameters=params+[{'right_stage':'pick'}]))
+    def fail(reason):
+        status['status'] = 'failed';status['failure'] = reason
+        current = status.get('current_task')
+        if current and next(t for t in inventory.data['tasks'] if t['id']==current)['status']=='running':
+            inventory.fail(current,session,reason)
+        if clearance_target and status.get('clearance_started'):
+            inventory.data['cells'][clearance_target] = {'state':'unknown','object_id':None}
+        inventory.data['needs_reconciliation'] = True
+        persist()
+        return [LogInfo(msg='SEQUENTIAL QUEUE FAILED: '+reason),EmitEvent(event=Shutdown(reason=reason))]
+    def begin(index):
+        task = tasks[index];inventory.start(task['id'],session)
+        status.update(status='running',current_task=task['id']);persist()
+        result = [LogInfo(msg=f"QUEUE TASK START: {index+1}/{len(tasks)} {task['object_id']} ({task['object_profile']}) {task['source']} -> {task['target']}")]
+        if staged_left:
+            result += start_gate(index, clearance_object=fixture if clear_occupied_table else None)
+        return result+[left_nodes[index]]
+    def start_gate(index, clearance_object=None):
+        suffix = 'check' if clearance_object else 'permit'
+        manifest = folder/f'table_gate_{index}_{suffix}.json'
+        write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index],
+            'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
+            'clearance_object':clearance_object})
+        gate = Node(package='fr3_object_pick_test',executable='left_table_gate.py',name=f'queue_table_gate_{index}_{suffix}',
+            output='screen',arguments=['--manifest',str(manifest)],parameters=[{'use_sim_time':True}])
+        callback = after_clearance_check if clearance_object else after_table_gate
+        return [RegisterEventHandler(OnProcessExit(target_action=gate,on_exit=lambda event,ctx:callback(index,event,ctx))),gate]
+    def after_clearance_check(index,event,context):
+        if context.is_shutdown:
+            return []
+        if event.returncode != 0:
+            return fail('Could not verify held left prism before table clearance')
+        task = tasks[index]
+        _,params,*_ = generate(int(task['source'][3]),int(task['source'][5]),3,int(clearance_target[5]),fixture)
+        right = Node(package='fr3_object_pick_test',executable='prism_right_pick',name='queue_right_clearance',output='screen',
+            parameters=params+[{'right_stage':'shelf_place',
+                               'external_left_parking':True,'waiting_left_object':task['object_id']}])
+        status['clearance_started'] = True
+        persist()
+        return [RegisterEventHandler(OnProcessExit(target_action=right,on_exit=lambda e,c:after_clearance(index,e,c))),right]
+    def after_clearance(index,event,context):
+        if context.is_shutdown:
+            return []
+        status['stage_events'].append({'stage':'clear_table','task':index,'exit_code':event.returncode})
+        if event.returncode != 0:
+            return fail('Right arm failed to clear the table')
+        center,surface = cell_center(cfg,2,3,int(clearance_target[5]),.035)
+        expected[fixture].update(cell=clearance_target,center=center,surface=surface,shelf_link='shelf_2_link',yaw=0.0)
+        persist()
+        return start_gate(index)
+    def after_table_gate(index,event,context):
+        if context.is_shutdown:return []
+        status['stage_events'].append({'stage':'left_table_gate','task':index,'exit_code':event.returncode})
+        if event.returncode != 0:return fail(f'Left table gate failed for task {index+1}')
+        gate_passed.add(index)
+        persist()
+        return [LogInfo(msg=f'QUEUE LEFT TABLE GATE COMPLETE: task {index+1}')]
+    def verify_node(index):
+        manifest = folder/f'verify_{index}.json'
+        write_json(manifest,{'objects':list(expected.values())})
+        return Node(package='fr3_object_pick_test',executable='queue_scene_verify.py',name=f'queue_verify_{index}',output='screen',
+                    arguments=['--manifest',str(manifest)],parameters=[{'use_sim_time':True}])
+    def verification_done(index,event,context):
+        if context.is_shutdown:
+            return []
+        record_stage('verify',index,event)
+        if event.returncode != 0:
+            return fail(f'Physical scene verification failed after task {index}')
+        if index:
+            task = tasks[index-1]
+            inventory.succeed(task['id'],session,source_empty=True,target_object_id=task['object_id'])
+            if clearance_target:
+                inventory.data['objects'][fixture] = expected[fixture]['spec']
+                inventory.data['cells'][clearance_target] = {'state':'occupied','object_id':fixture}
+            inventory.validate();status['completed'] = index;persist()
+        if index == len(tasks):
+            status.update(status='succeeded',current_task=None);persist()
+            result = [LogInfo(msg=f'SEQUENTIAL QUEUE PASSED: {index}/{len(tasks)} tasks; single Gazebo session; objects verified')]
+            if shutdown_on_success:
+                result.append(EmitEvent(event=Shutdown(reason='Simulation transfer verified')))
+            return result
+        return begin(index)
+    def after_left(index,event,context):
+        if context.is_shutdown:
+            return []
+        record_stage('left',index,event);persist()
+        if event.returncode != 0:
+            return fail(f'Left stage failed for task {index+1}')
+        if staged_left and index not in gate_passed:
+            return fail(f'Left stage ended without coordinator gate confirmation for task {index+1}')
+        return [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}'),park_nodes[index] if coordinated_parking else right_nodes[index]]
+    def after_park(index,event,context):
+        if context.is_shutdown:
+            return []
+        record_stage('park_left',index,event);persist()
+        if event.returncode != 0:
+            return fail(f'Coordinator left parking failed for task {index+1}')
+        return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; starting right actor'),right_nodes[index]]
+    def after_right(index,event,context):
+        if context.is_shutdown:
+            return []
+        record_stage('right',index,event);persist()
+        if event.returncode != 0:
+            return fail(f'Right stage failed for task {index+1}')
+        task = tasks[index]
+        # Construct expected physical locations without prematurely committing
+        # inventory success. The verifier must observe the correct object there.
+        record = expected[task['object_id']];target = task['target']
+        center,surface = cell_center(cfg,2,int(target[3]),int(target[5]),record['spec']['dimensions_m'][2])
+        record.update(cell=target,center=center,surface=surface,shelf_link='shelf_2_link',yaw=0.0)
+        verify = verify_node(index+1)
+        return [measure_start(verify,'verify',index+1),
+                RegisterEventHandler(OnProcessExit(target_action=verify,on_exit=lambda e,c,i=index+1:verification_done(i,e,c))),verify]
+    for index in range(len(tasks)):
+        actions[0:0] = [measure_start(node,stage,index) for node,stage in
+                        ((left_nodes[index],'left'),(right_nodes[index],'right'),(park_nodes[index],'park_left'))]
+        actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=left_nodes[index],on_exit=lambda e,c,i=index:after_left(i,e,c))))
+        actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=right_nodes[index],on_exit=lambda e,c,i=index:after_right(i,e,c))))
+        actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=park_nodes[index],on_exit=lambda e,c,i=index:after_park(i,e,c))))
+    initial = verify_node(0)
+    actions.insert(0,measure_start(initial,'verify',0))
+    actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=initial,on_exit=lambda e,c:verification_done(0,e,c))))
+    def on_shutdown(event,context):
+        if status['status'] not in ('failed','succeeded'):
+            fail('Interrupted before queue completion')
+        return []
+    actions.insert(0,RegisterEventHandler(OnShutdown(on_shutdown=on_shutdown)))
+    persist();actions.append(initial)
+    return actions
+
+
+def generate_launch_description():
+    return LaunchDescription([DeclareLaunchArgument('state'),DeclareLaunchArgument('report'),
+        DeclareLaunchArgument('task_id',default_value=''),
+        DeclareLaunchArgument('shutdown_on_success',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('reuse_checked_shelf_route',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('coordinated_parking',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('staged_left',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('defer_table_plan',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('occupied_table_probe',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('clear_occupied_table',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('headless',default_value='false',choices=['true','false']),OpaqueFunction(function=setup)])

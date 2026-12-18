@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>fr3_object_pick_test</name><version>0.1.0</version>
+  <description>Isolated physical prism pick, lift and hold qualification.</description>
+  <maintainer email="maysablam41@hotmail.com">Project maintainers</maintainer>
+  <license>TODO: License declaration</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend><depend>rclcpp_action</depend><depend>control_msgs</depend>
+  <depend>controller_manager_msgs</depend><depend>sensor_msgs</depend><depend>shape_msgs</depend>
+  <depend>ros_gz_interfaces</depend><depend>moveit_ros_planning_interface</depend>
+  <depend>moveit_core</depend><depend>moveit_msgs</depend><depend>geometry_msgs</depend>
+  <depend>geometric_shapes</depend><depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <exec_depend>fr3_cooperative_control</exec_depend><exec_depend>fr3_task_interface</exec_depend>
+  <exec_depend>launch_ros</exec_depend><exec_depend>ros_gz_sim</exec_depend><exec_depend>ros_gz_bridge</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
