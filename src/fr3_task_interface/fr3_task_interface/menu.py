@@ -145,6 +145,7 @@ def main(argv=None):
     action.add_argument('--export', type=Path, metavar='JSON_DOSYASI')
     action.add_argument('--run', metavar='GOREV_KIMLIGI')
     action.add_argument('--run-all', action='store_true', help='tüm hazır görevleri tek Gazebo oturumunda çalıştır')
+    action.add_argument('--live', action='store_true', help='Gazebo açıkken yeni görev seç')
     args = parser.parse_args(argv)
     store = StateStore(args.state, initial_profile=args.profile)
     try:
@@ -160,6 +161,10 @@ def main(argv=None):
         elif args.export:
             count = store.export_requests(args.export)
             print(f'{count} hazır görev kaydedildi: {args.export.expanduser().resolve()}')
+        elif args.live:
+            from .live import run_live
+            run_live(store, show_inventory, headless=args.headless,
+                     reuse_shelf_route=args.reuse_shelf_route)
         elif args.run or args.run_all:
             run_prepared(store, args.run, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route)
         else:
