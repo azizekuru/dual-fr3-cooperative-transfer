@@ -1,4 +1,5 @@
 """Run prepared menu tasks and commit verified Gazebo results."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -58,21 +59,28 @@ def stop_launch_group(group):
         return
 
 
-def launch_simulation(command):
+@contextmanager
+def simulation_process(command, output=None):
     token = uuid4().hex
-    with subprocess.Popen(command, start_new_session=True, env={**os.environ, LAUNCH_TOKEN: token}) as launch:
+    with subprocess.Popen(command, start_new_session=True, stdout=output,
+                          stderr=subprocess.STDOUT if output is not None else None,
+                          env={**os.environ, LAUNCH_TOKEN: token}) as launch:
         try:
-            return launch.wait()
-        except KeyboardInterrupt:
-            try:
-                os.killpg(launch.pid, signal.SIGINT)
-                launch.wait(timeout=12)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-            raise
+            yield launch
         finally:
+            if launch.poll() is None:
+                try:
+                    os.killpg(launch.pid, signal.SIGINT)
+                    launch.wait(timeout=12)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
             stop_launch_group(launch.pid)
             stop_detached_launch_processes(token)
+
+
+def launch_simulation(command):
+    with simulation_process(command) as launch:
+        return launch.wait()
 
 
 def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False):

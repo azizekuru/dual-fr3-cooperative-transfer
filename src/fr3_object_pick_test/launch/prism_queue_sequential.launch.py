@@ -10,13 +10,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory, get_package_prefix
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, RegisterEventHandler, LogInfo, EmitEvent
+from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, RegisterEventHandler, LogInfo, EmitEvent, TimerAction
 from launch.event_handlers import OnProcessExit, OnProcessStart, OnShutdown
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, EnvironmentVariable
 from launch_ros.actions import Node
 from fr3_task_interface.storage import write_json
+from fr3_task_interface.inventory import Inventory, InventoryError
+from fr3_task_interface.objects import transfer_profile
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from prism_scene import carry_parameters, cell_center, generate, legacy_module
 from prism_identity import object_binding
@@ -33,6 +35,7 @@ def setup(context):
     task_id = LaunchConfiguration('task_id').perform(context)
     source_bytes = source.read_bytes();inventory,tasks = queue_inventory(json.loads(source_bytes), task_id)
     shutdown_on_success = LaunchConfiguration('shutdown_on_success').perform(context) == 'true'
+    live = LaunchConfiguration('live').perform(context) == 'true'
     reuse_shelf_route = LaunchConfiguration('reuse_checked_shelf_route').perform(context) == 'true'
     headless = LaunchConfiguration('headless').perform(context) == 'true'
     coordinated_parking = LaunchConfiguration('coordinated_parking').perform(context) == 'true'
@@ -40,6 +43,8 @@ def setup(context):
     defer_table_plan = LaunchConfiguration('defer_table_plan').perform(context) == 'true'
     occupied_table_probe = LaunchConfiguration('occupied_table_probe').perform(context) == 'true'
     clear_occupied_table = LaunchConfiguration('clear_occupied_table').perform(context) == 'true'
+    if live and (shutdown_on_success or staged_left or occupied_table_probe):
+        raise ValueError('Live sessions require the standard sequential transfer.')
     if staged_left and not coordinated_parking:
         raise ValueError('staged_left requires coordinated_parking:=true')
     if defer_table_plan and not staged_left:
@@ -62,7 +67,7 @@ def setup(context):
     status['reuse_checked_shelf_route'] = reuse_shelf_route
     def persist():
         status['elapsed_s'] = round(time.monotonic()-start,3)
-        write_json(report,status);write_json(final_state,inventory.data)
+        write_json(final_state,inventory.data);write_json(report,status)
     first = tasks[0]
     moveit,_,folder,robot,world,_,_,_ = generate(int(first['source'][3]),int(first['source'][5]),int(first['target'][3]),int(first['target'][5]),first['object_id'],first['object_profile'])
     cfg = legacy.workcell_layout.shelf_config(legacy.compartment.load_config(get_package_share_directory('fr3_cooperative_control')),dict(legacy.workcell_layout.U_CELL))
@@ -129,7 +134,7 @@ def setup(context):
             record['wall_s'] = round(time.monotonic()-began, 3)
         status['stage_events'].append(record)
 
-    for index,task in enumerate(tasks):
+    def make_actors(index, task):
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         left_nodes.append(Node(package='fr3_object_pick_test',executable='prism_pick_test',name=f'queue_left_{index}',output='screen',
             parameters=params+[{'source_center':center,'support_z':surface,'stage':'table_place','force_timing_fallback':False,
@@ -158,6 +163,34 @@ def setup(context):
         if staged_left:
             result += start_gate(index, clearance_object=fixture if clear_occupied_table else None)
         return result+[left_nodes[index]]
+    def wait_for_request(context):
+        if context.is_shutdown:
+            return []
+        request_path = report.with_name('request.json')
+        if not request_path.exists():
+            return [TimerAction(period=.5, actions=[OpaqueFunction(function=wait_for_request)])]
+        request = json.loads(request_path.read_text(encoding='utf-8'))
+        request_path.unlink()
+        if request.get('close') is True:
+            status['status'] = 'succeeded'
+            persist()
+            return [EmitEvent(event=Shutdown(reason='Live Gazebo session closed'))]
+        candidate = Inventory(inventory.data)
+        try:
+            task = candidate.prepare(request['source'], request['target'])
+            task['object_profile'] = transfer_profile(candidate.data['objects'][task['object_id']])
+        except (InventoryError, ValueError, KeyError) as error:
+            status.update(request_id=request['id'], request_error=str(error))
+            persist()
+            return wait_for_request(context)
+        index = len(tasks)
+        gate_services.append(f'/prism_queue/session_{session}/task_{index}/continue_to_table')
+        make_actors(index, task)
+        inventory.data = candidate.data
+        tasks.append(task)
+        status['tasks'].append({key:task[key] for key in ('id','object_id','object_profile','source','target')})
+        status.update(task_count=len(tasks), request_id=request['id'], request_error=None)
+        return actor_handlers(index)+begin(index)
     def start_gate(index, clearance_object=None):
         suffix = 'check' if clearance_object else 'permit'
         manifest = folder/f'table_gate_{index}_{suffix}.json'
@@ -215,8 +248,13 @@ def setup(context):
             if clearance_target:
                 inventory.data['objects'][fixture] = expected[fixture]['spec']
                 inventory.data['cells'][clearance_target] = {'state':'occupied','object_id':fixture}
-            inventory.validate();status['completed'] = index;persist()
+            inventory.validate();status.update(completed=index,current_task=None);persist()
         if index == len(tasks):
+            if live:
+                status['status'] = 'idle'
+                persist()
+                return [LogInfo(msg=f'LIVE QUEUE READY: {index} verified transfers'),
+                        TimerAction(period=.5, actions=[OpaqueFunction(function=wait_for_request)])]
             status.update(status='succeeded',current_task=None);persist()
             result = [LogInfo(msg=f'SEQUENTIAL QUEUE PASSED: {index}/{len(tasks)} tasks; single Gazebo session; objects verified')]
             if shutdown_on_success:
@@ -254,12 +292,15 @@ def setup(context):
         verify = verify_node(index+1)
         return [measure_start(verify,'verify',index+1),
                 RegisterEventHandler(OnProcessExit(target_action=verify,on_exit=lambda e,c,i=index+1:verification_done(i,e,c))),verify]
-    for index in range(len(tasks)):
-        actions[0:0] = [measure_start(node,stage,index) for node,stage in
+    def actor_handlers(index):
+        handlers = [measure_start(node,stage,index) for node,stage in
                         ((left_nodes[index],'left'),(right_nodes[index],'right'),(park_nodes[index],'park_left'))]
-        actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=left_nodes[index],on_exit=lambda e,c,i=index:after_left(i,e,c))))
-        actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=right_nodes[index],on_exit=lambda e,c,i=index:after_right(i,e,c))))
-        actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=park_nodes[index],on_exit=lambda e,c,i=index:after_park(i,e,c))))
+        for node, callback in ((left_nodes[index],after_left),(right_nodes[index],after_right),(park_nodes[index],after_park)):
+            handlers.append(RegisterEventHandler(OnProcessExit(target_action=node,on_exit=lambda e,c,i=index,cb=callback:cb(i,e,c))))
+        return handlers
+    for index, task in enumerate(tasks):
+        make_actors(index, task)
+        actions[0:0] = actor_handlers(index)
     initial = verify_node(0)
     actions.insert(0,measure_start(initial,'verify',0))
     actions.insert(0,RegisterEventHandler(OnProcessExit(target_action=initial,on_exit=lambda e,c:verification_done(0,e,c))))
@@ -275,6 +316,7 @@ def setup(context):
 def generate_launch_description():
     return LaunchDescription([DeclareLaunchArgument('state'),DeclareLaunchArgument('report'),
         DeclareLaunchArgument('task_id',default_value=''),
+        DeclareLaunchArgument('live',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('shutdown_on_success',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('reuse_checked_shelf_route',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('coordinated_parking',default_value='false',choices=['true','false']),
