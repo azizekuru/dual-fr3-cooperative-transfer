@@ -52,9 +52,11 @@ def prepare(store, source, target):
     print('Robot çalıştırılmadı; doluluk değişmedi.')
 
 
-def interactive(store, *, headless=False, reuse_shelf_route=False):
+def interactive(store, *, headless=False, reuse_shelf_route=False, reduce_table_timing_points=False):
     print('RAF GÖREVLERİ — bilinen nesnelerle Gazebo simülasyonu')
     print('Raf kaydı, hazırlanan görevleri ve tamamlanan Gazebo aktarım sonuçlarını gösterir.')
+    if reduce_table_timing_points:
+        print('Sol kolun masa taşıma zamanlama deneyi açık.')
     while True:
         print('\n1 Raf planı | 2 Görev hazırla | 3 Hazır görevler | 4 Görev iptal | 5 Dışa aktar')
         print('6 Nesne bilgileri | 7 Nesne tanımı değiştir | 8 Tek görev çalıştır | 9 Tüm hazır görevleri çalıştır | 0 Çık')
@@ -117,9 +119,11 @@ def interactive(store, *, headless=False, reuse_shelf_route=False):
                 if not selection.isdigit() or not 1 <= int(selection) <= len(tasks):
                     raise InventoryError('Listedeki bir görev numarasını gir.')
                 run_prepared(store, tasks[int(selection) - 1]['id'], headless=headless,
-                             reuse_shelf_route=reuse_shelf_route)
+                             reuse_shelf_route=reuse_shelf_route,
+                             reduce_table_timing_points=reduce_table_timing_points)
             elif choice == '9':
-                run_prepared(store, headless=headless, reuse_shelf_route=reuse_shelf_route)
+                run_prepared(store, headless=headless, reuse_shelf_route=reuse_shelf_route,
+                             reduce_table_timing_points=reduce_table_timing_points)
             elif choice == '10':
                 reuse_shelf_route = not reuse_shelf_route
             else:
@@ -137,6 +141,14 @@ def main(argv=None):
     parser.add_argument('--headless', action='store_true', help='Gazebo penceresi açmadan çalıştır')
     parser.add_argument('--reuse-shelf-route', action='store_true',
                         help='sağ kolun denetlenmiş raf yörüngesini yeniden kullan')
+    parser.add_argument('--reduce-table-timing-points', action='store_true',
+                        help='sol kolun düz yatay masa taşıma yolu için deneysel zamanlamayı aç')
+    parser.add_argument('--overlap', action='store_true',
+                        help='--run-all ile sıradaki raf alımını masadan alımla eşleştir')
+    parser.add_argument('--pipeline', action='store_true',
+                        help='--overlap ile sağ kol rafa giderken sol kolu masa önüne taşı (prizma)')
+    parser.add_argument('--early-table', action='store_true',
+                        help='sağ kol rafa indirirken doğrulanmış boş masaya yaklaş')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--status', action='store_true')
     action.add_argument('--prepare', nargs=2, metavar=('KAYNAK', 'HEDEF'))
@@ -147,6 +159,12 @@ def main(argv=None):
     action.add_argument('--run-all', action='store_true', help='tüm hazır görevleri tek Gazebo oturumunda çalıştır')
     action.add_argument('--live', action='store_true', help='Gazebo açıkken yeni görev seç')
     args = parser.parse_args(argv)
+    if args.early_table and not args.pipeline:
+        parser.error('--early-table için --pipeline gerekiyor.')
+    if args.pipeline and not args.overlap:
+        parser.error('--pipeline için --overlap ve --run-all gerekiyor.')
+    if args.overlap and not args.run_all:
+        parser.error('--overlap seçeneği --run-all ile kullanılır.')
     store = StateStore(args.state, initial_profile=args.profile)
     try:
         if args.status:
@@ -164,12 +182,16 @@ def main(argv=None):
         elif args.live:
             from .live import run_live
             run_live(store, show_inventory, headless=args.headless,
-                     reuse_shelf_route=args.reuse_shelf_route)
+                     reuse_shelf_route=args.reuse_shelf_route,
+                     reduce_table_timing_points=args.reduce_table_timing_points)
         elif args.run or args.run_all:
-            run_prepared(store, args.run, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route)
+            run_prepared(store, args.run, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route,
+                         reduce_table_timing_points=args.reduce_table_timing_points, overlap=args.overlap,
+                         pipeline=args.pipeline, early_table=args.early_table)
         else:
             store.read()
-            interactive(store, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route)
+            interactive(store, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route,
+                        reduce_table_timing_points=args.reduce_table_timing_points)
     except (InventoryError, OSError) as error:
         print(f'İşlem yapılmadı: {error}')
         return 2

@@ -140,10 +140,33 @@ class StoreAndMenuTest(unittest.TestCase):
         task = self.store.update(lambda inv: inv.prepare('s1r3c1', 's2r3c2'))
         with patch('builtins.input', side_effect=['10', '8', '1', '9', '10', '9', '0']), \
                 patch('fr3_task_interface.menu.run_prepared') as run, patch('builtins.print'):
-            interactive(self.store)
+            interactive(self.store, reduce_table_timing_points=True)
         self.assertEqual([call.args for call in run.call_args_list],
                          [(self.store, task['id']), (self.store,), (self.store,)])
         self.assertEqual([call.kwargs['reuse_shelf_route'] for call in run.call_args_list], [True, True, False])
+        self.assertTrue(all(call.kwargs['reduce_table_timing_points'] for call in run.call_args_list))
+
+    def test_paired_queue_requires_two_tasks_and_paired_report(self):
+        self.store.update(lambda inv: inv.prepare('s1r3c1', 's2r3c1'))
+        with patch('fr3_task_interface.simulation.launch_simulation') as launch:
+            with self.assertRaises(InventoryError):
+                run_prepared(self.store, overlap=True)
+            launch.assert_not_called()
+        self.store.update(lambda inv: inv.prepare('s1r3c2', 's2r3c2'))
+        original = self.store.read().data
+
+        def launch(args):
+            self.assertIn('overlap:=true', args)
+            settings = dict(value.split(':=', 1) for value in args if ':=' in value)
+            report = Path(settings['report'])
+            write_json(report, {'status':'succeeded', 'completed':2, 'mode':'sequential_single_session'})
+            write_json(report.with_suffix('.state.json'), original)
+            return 0
+
+        with patch('fr3_task_interface.simulation.launch_simulation', side_effect=launch):
+            with self.assertRaisesRegex(InventoryError, 'Başarı doğrulanamadı'):
+                run_prepared(self.store, overlap=True)
+        self.assertEqual(self.store.read().data, original)
 
     def test_simulation_updates_only_verified_selected_task(self):
         store = StateStore(self.path, initial_profile='mixed')
@@ -155,6 +178,7 @@ class StoreAndMenuTest(unittest.TestCase):
             self.assertEqual(settings['task_id'], selected['id'])
             self.assertEqual(settings['shutdown_on_success'], 'true')
             self.assertEqual(settings['reuse_checked_shelf_route'], 'true')
+            self.assertEqual(settings['reduce_table_timing_points'], 'true')
             path = Path(settings['state'])
             current = Inventory(json.loads(path.read_bytes()))
             self.assertEqual(len(current.data['objects']), 8)
@@ -164,6 +188,7 @@ class StoreAndMenuTest(unittest.TestCase):
             report = Path(settings['report'])
             write_json(report, {'status': 'succeeded', 'completed': 1, 'session_id': 'gazebo-test',
                                 'reuse_checked_shelf_route': True,
+                                'reduce_table_timing_points': True,
                                 'input_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                                 'tasks': [{key: selected[key] for key in ('id', 'object_id', 'source', 'target')}
                                           | {'object_profile': 'cylinder40'}]})
@@ -171,7 +196,8 @@ class StoreAndMenuTest(unittest.TestCase):
             return 0
 
         with patch('fr3_task_interface.simulation.launch_simulation', side_effect=launch):
-            run_prepared(store, selected['id'], headless=True, reuse_shelf_route=True)
+            run_prepared(store, selected['id'], headless=True, reuse_shelf_route=True,
+                         reduce_table_timing_points=True)
         result = store.read().data
         self.assertEqual(result['cells']['s1r3c2']['state'], 'empty')
         self.assertEqual(result['cells']['s2r3c1']['object_id'], selected['object_id'])

@@ -83,7 +83,8 @@ def launch_simulation(command):
         return launch.wait()
 
 
-def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False):
+def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False,
+                 reduce_table_timing_points=False, overlap=False, pipeline=False, early_table=False):
     original = store.read()
     if original.data['needs_reconciliation'] or any(
             item['status'] == 'running' for item in original.data['tasks']):
@@ -92,6 +93,12 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
              (task_id is None or item['id'] == task_id)]
     if not tasks:
         raise InventoryError('Seçilen görev hazır durumda değil.' if task_id is not None else 'Hazır görev yok.')
+    if overlap and len(tasks) < 2:
+        raise InventoryError('İki kolu birlikte çalıştırmak için en az iki hazır görev gerekiyor.')
+    if early_table and not pipeline:
+        raise InventoryError('Erken masa yaklaşımı için --pipeline gerekiyor.')
+    if pipeline and not overlap:
+        raise InventoryError('Masaya paralel yaklaşma için çift kol modu gerekiyor.')
     steps = []
     for task in tasks:
         spec = original.data['objects'][task['object_id']]
@@ -99,6 +106,8 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
             profile = transfer_profile(spec)
         except ValueError as error:
             raise InventoryError(f"{spec['label']}: {error}") from error
+        if pipeline and profile != 'prism60':
+            raise InventoryError('Bu deney yalnızca 60 mm prizmalar için kullanılabilir.')
         steps.append((task, spec['label'], profile))
     expected_tasks = [{key: task[key] for key in ('id', 'object_id', 'source', 'target')}
                       | {'object_profile': profile} for task, _, profile in steps]
@@ -116,8 +125,12 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
         'ros2', 'launch', 'fr3_object_pick_test', 'prism_queue_sequential.launch.py',
         f'state:={snapshot}', f'report:={report}',
         *([f'task_id:={task_id}'] if task_id is not None else []),
+        *(['overlap:=true'] if overlap else []),
+        *(['pipeline:=true'] if pipeline else []),
+        *(['early_table:=true'] if early_table else []),
         'shutdown_on_success:=true', f'headless:={str(headless).lower()}',
         f'reuse_checked_shelf_route:={str(reuse_shelf_route).lower()}',
+        f'reduce_table_timing_points:={str(reduce_table_timing_points).lower()}',
     ])
     if not report.exists():
         raise InventoryError('Gazebo doğrulaması başlamadı. Ayrıntı için yukarıdaki başlatma çıktısına bak.')
@@ -125,8 +138,12 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
         status = json.loads(report.read_text(encoding='utf-8'))
         final = json.loads(report.with_suffix('.state.json').read_text(encoding='utf-8'))
         if (returncode or status['status'] != 'succeeded' or status['completed'] != len(tasks) or
+                (status.get('mode') == 'paired_pickups') != overlap or
+                status.get('pipeline', False) is not pipeline or
+                status.get('early_table', False) is not early_table or
                 status['input_sha256'] != digest or status['tasks'] != expected_tasks or
-                status.get('reuse_checked_shelf_route', False) != reuse_shelf_route):
+                status.get('reuse_checked_shelf_route', False) != reuse_shelf_route or
+                status.get('reduce_table_timing_points', False) != reduce_table_timing_points):
             raise ValueError(status.get('failure') or 'Başarı doğrulanamadı')
         verified = Inventory(original.data)
         session = status['session_id']

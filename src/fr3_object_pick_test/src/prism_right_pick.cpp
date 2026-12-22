@@ -1,3 +1,4 @@
+#include "queue_motion_client.hpp"
 // Physical right-arm prism pickup after the separate, validated left placement.
 #include <future>
 #include <thread>
@@ -73,6 +74,9 @@ public:
 class RightPick {
   using Scene=std::shared_ptr<planning_scene::PlanningScene>;
   rclcpp::Node::SharedPtr n_;
+  prism_test::QueueMotionClient paired_{n_};
+  bool pipeline_=false;
+  bool early_table_=false;
   const fc::ObjectBinding binding_=fc::objectBindingFromNode(n_);
   const std::string object_id_=binding_.id;
   fc::ArmNames names_{"right"},left_names_{"left"};
@@ -259,7 +263,7 @@ class RightPick {
       require(std::abs(reached[i]-clearance_start_joints_[i])<.003,"Right arm did not return to its clearance start posture");
     RCLCPP_INFO(n_->get_logger(),"RIGHT CLEARANCE RETURN PASSED");
   }
-  void execute(fc::ArmMotion & motion,const moveit_msgs::msg::RobotTrajectory & msg,bool holding) {
+  void execute(fc::ArmMotion & motion,const moveit_msgs::msg::RobotTrajectory & msg,bool holding,bool pair=false) {
     require(!external_left_parking_ || motion.names().group==names_.group,
       "Coordinated right actor cannot send a left-arm trajectory");
     const auto current=motion.group().getCurrentState(3);require(bool(current) && !msg.joint_trajectory.points.empty(),"Missing execution start state");
@@ -267,9 +271,9 @@ class RightPick {
     for(size_t i=0;i<msg.joint_trajectory.joint_names.size();++i)
       require(std::abs(current->getVariablePosition(msg.joint_trajectory.joint_names[i])-msg.joint_trajectory.points.front().positions[i])<.01,
         "Right prism execution start mismatch");
-    auto result=std::async(std::launch::async,[&]{return motion.group().execute(msg);});
+    auto result=std::async(std::launch::async,[&]{return pair ? paired_.run(motion.group(),msg) : motion.group().execute(msg);});
     try {
-      const auto deadline=Wall::now()+125s;
+      const auto deadline=Wall::now()+(pair ? 310s : 125s);
       while(result.wait_for(100ms)!=std::future_status::ready) {
         require(Wall::now()<deadline,"Right prism execution wall timeout");if(holding) held();else if(released_) releasedSample();else resting();
         if(!waiting_left_joints_.empty()) {
@@ -280,10 +284,10 @@ class RightPick {
       }
       require(result.get()==moveit::core::MoveItErrorCode::SUCCESS,"Right prism execution failed");
       if(holding) held();else if(released_) releasedSample();else resting();
-    }catch(...) {motion.group().stop();if(result.valid()) result.wait();throw;}
+    }catch(...) {if(pair) paired_.cancel();motion.group().stop();if(result.valid()) result.wait();throw;}
   }
-  void execute(fc::ArmMotion & motion,robot_trajectory::RobotTrajectory & t,bool holding) {
-    moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);execute(motion,msg,holding);
+  void execute(fc::ArmMotion & motion,robot_trajectory::RobotTrajectory & t,bool holding,bool pair=false) {
+    moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);execute(motion,msg,holding,pair);
   }
   void checkPlan(fc::ArmMotion & motion,const Scene & s,const fc::Group::Plan & plan,const moveit::core::RobotState & start) {
     robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);t.setRobotTrajectoryMsg(start,plan.trajectory);
@@ -407,7 +411,8 @@ class RightPick {
         const double plan_wall=std::chrono::duration<double>(Wall::now()-plan_start).count();
         RCLCPP_INFO(n_->get_logger(),"PRISM ENTRY LEG: center=(%.4f,%.4f,%.4f) yaw=%.0f",center.x(),center.y(),center.z(),angle*180/M_PI);
         const auto execute_start=Wall::now();
-        execute(right_,leg,true);right_.waitAt(&target,.001,.003);
+        const bool paired_leg=leg_index==1 || (pipeline_ && (leg_index==3 || leg_index==5));
+        execute(right_,leg,true,paired_.enabled() && paired_leg);right_.waitAt(&target,.001,.003);
         RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF LEG TIMING: planning_wall=%.3f s execution_wall=%.3f s trajectory_sim=%.3f s",
           plan_wall,std::chrono::duration<double>(Wall::now()-execute_start).count(),leg.getDuration());
         require(s->setPlanningSceneMsg(right_.sceneSnapshot()),"Prism entry scene refresh failed");
@@ -551,9 +556,9 @@ class RightPick {
           require(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"Right free approach planning failed");
           auto inflated=scene(right_);checkPlan(right_,inflated,plan,inflated->getCurrentState());
           require(right_.scene().applyCollisionObject(object(initial_)),"Could not restore exact prism");
-          moved=true;execute(right_,plan.trajectory,false);right_.waitAt(&pre,.001,.003);
+          moved=true;execute(right_,plan.trajectory,false,paired_.enabled());right_.waitAt(&pre,.001,.003);
           right_.setBoxCollisions({{names_.left_finger,true},{names_.right_finger,true}});
-          auto entry=path(right_,scene(right_),pick,.03);execute(right_,entry,false);right_.waitAt(&pick,.0005,.003);
+          auto entry=path(right_,scene(right_),pick,.03);execute(right_,entry,false,paired_.enabled());right_.waitAt(&pick,.0005,.003);
           return;
         }catch(const std::exception & e) {
           right_.scene().applyCollisionObject(object(initial_));if(moved) throw;
@@ -593,6 +598,10 @@ public:
       });
     const auto p=n->get_parameter("place_center").as_double_array();require(p.size()==3,"Missing prism placement geometry");expected_={p[0],p[1],p[2]};
     surface_=n->get_parameter("place_surface").as_double();contacts_.setGazeboZOffset(.05);
+    pipeline_=n->has_parameter("pipeline_carry") && n->get_parameter("pipeline_carry").as_bool();
+    early_table_=n->has_parameter("early_table") && n->get_parameter("early_table").as_bool();
+    require(!early_table_ || pipeline_,"Early table approach requires paired carry");
+    require(!pipeline_ || paired_.enabled(),"Pipeline requires the paired executor");
     stage_=n->get_parameter("right_stage").as_string();require(stage_=="pick" || stage_=="shelf_hold" || stage_=="shelf_probe" || stage_=="shelf_search" || stage_=="shelf_entry" || stage_=="shelf_place","Invalid right prism stage");
     if(!n->has_parameter("reuse_checked_shelf_route")) n->declare_parameter("reuse_checked_shelf_route",false);
     reuse_checked_shelf_route_=n->get_parameter("reuse_checked_shelf_route").as_bool();
@@ -663,7 +672,7 @@ public:
     const auto attach_end=Wall::now()+5s;
     while(right_.scene().getAttachedObjects({object_id_}).empty() && Wall::now()<attach_end) std::this_thread::sleep_for(100ms);
     require(!right_.scene().getAttachedObjects({object_id_}).empty(),"Right planning attachment unavailable");
-    Pose up=tcp;up.position.z+=.04;auto lift=path(right_,scene(right_),up,.02);execute(right_,lift,true);right_.waitAt(&up,.001,.003);
+    Pose up=tcp;up.position.z+=.04;auto lift=path(right_,scene(right_),up,.02);execute(right_,lift,true,paired_.enabled());right_.waitAt(&up,.001,.003);
     const auto lifted=box_.stable();const double rise=lifted.position.z-initial_.position.z;
     require(std::abs(rise-.04)<.005 && (fc::point(lifted)-fc::point(initial_)).head<2>().norm()<.005,"Right physical prism did not follow 40 mm lift");
     right_.setBoxCollisions({{"table_link",false}});right_.checkStartState("RIGHT PRISM LIFTED");
