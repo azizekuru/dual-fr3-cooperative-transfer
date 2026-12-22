@@ -30,7 +30,8 @@ def wait_until_idle(process, report, digest, request_id=None):
     raise InventoryError(f'Gazebo görev bekleme durumuna ulaşmadan kapandı. Kayıt: {report.parent / "run.log"}')
 
 
-def run_live(store, show_inventory, *, headless=False, reuse_shelf_route=False):
+def run_live(store, show_inventory, *, headless=False, reuse_shelf_route=False,
+             reduce_table_timing_points=False):
     saved = store.read()
     if saved.data['needs_reconciliation'] or any(t['status'] == 'running' for t in saved.data['tasks']):
         raise InventoryError('Önce raf kaydının fiziksel durumu doğrulanmalı.')
@@ -51,6 +52,7 @@ def run_live(store, show_inventory, *, headless=False, reuse_shelf_route=False):
         f'state:={snapshot}', f'report:={report}', 'live:=true',
         f'headless:={str(headless).lower()}',
         f'reuse_checked_shelf_route:={str(reuse_shelf_route).lower()}',
+        f'reduce_table_timing_points:={str(reduce_table_timing_points).lower()}',
     ]
     log_path = folder / 'run.log'
     print(f'Gazebo oturum kaydı — {log_path}', flush=True)

@@ -28,6 +28,10 @@ yeniden kullanma kipini bu menü oturumunda açar veya kapatır. Ayar hem tek
 göreve hem hazır kuyruğa uygulanır ve koşu raporuna yazılır. Menü ilk açıldığında
 ayar kapalıdır. Açık başlatmak için `--reuse-shelf-route` kullanılabilir.
 
+`--reduce-table-timing-points`, sol kolun uzun, düz masa taşıma yolunun
+deneysel zamanlamasını açar. Tek görev ve kuyruk bu ayarı koşu raporuna
+yazar. Sağ kol ayarı ayrıca seçilebilir.
+
 ## Görev kuyruğu ve kol koordinasyonu
 
 Kuyruğu sona kadar işleyen, ortak masa kullanımını ve kol aşamalarının

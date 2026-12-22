@@ -25,6 +25,7 @@ def main():
     code=1
     try:
         manifest=json.loads(Path(args.manifest).read_text())
+        check_both=any(manifest.get(k) for k in ('clearance_object','right_held','above_pedestal'))
         if not manifest['service'].startswith('/prism_queue/session_'):
             raise ValueError('Session-scoped gate service required')
         poses,received,stamps={},{},{}
@@ -49,7 +50,7 @@ def main():
         subscriptions=[node.create_subscription(PoseStamped,r['pose_topic'],lambda m,k=r['object_id']:pose(k,m),qos_profile_sensor_data) for r in manifest['objects']]
         def observe_joints(msg):
             joints(msg,'right')
-            if manifest.get('clearance_object'):
+            if check_both:
                 joints(msg,'left')
         subscriptions.append(node.create_subscription(JointState,'/joint_states',observe_joints,qos_profile_sensor_data))
         gate=node.create_client(Trigger,manifest['service']);scene=node.create_client(GetPlanningScene,'/get_planning_scene')
@@ -60,9 +61,21 @@ def main():
                 if predicate():return
             raise RuntimeError('Left-stage coordinator timeout')
         wait(lambda:gate.service_is_ready() and scene.service_is_ready())
-        node.get_logger().info('LEFT TABLE GATE HOLD CHECK: source stage ready; observing held prism and idle right arm')
+        node.get_logger().info('LEFT TABLE GATE HOLD CHECK: checking object poses and joint feedback')
         # Let the left process exercise its live grasp monitor before granting.
         start=time.monotonic();wait(lambda:time.monotonic()-start>=3)
+        # Discovery and joint feedback may arrive later than the pose topics.
+        # Require a complete stationary window before querying the scene.
+        deadline=min(deadline,time.monotonic()+15)
+        def feedback_ready():
+            now=time.monotonic()
+            for arm in ('right','left') if check_both else ('right',):
+                samples=joint_samples[arm]
+                if len(samples)<3 or samples[-1][0]-samples[0][0]<.5 or now-samples[-1][0]>=1:
+                    return False
+                validate_stationary(samples,now,arm)
+            return True
+        wait(feedback_ready)
         request=GetPlanningScene.Request()
         request.components.components=PlanningSceneComponents.ROBOT_STATE_ATTACHED_OBJECTS | PlanningSceneComponents.WORLD_OBJECT_NAMES
         future=scene.call_async(request);wait(future.done);snapshot=future.result().scene
@@ -72,14 +85,15 @@ def main():
         now=time.monotonic()
         validate_gate(manifest,poses,received,joint_samples['right'],attached,world_ids,now,
                       expected_table_object=clearance_object)
-        if clearance_object:
+        if check_both:
             validate_stationary(joint_samples['left'],now,'left')
+        if clearance_object:
             node.get_logger().info('LEFT HOLD VERIFIED FOR TABLE CLEARANCE')
             code=0
             return code
         future=gate.call_async(Trigger.Request());wait(future.done)
         if not future.result().success:raise RuntimeError('Left actor rejected table permit: '+future.result().message)
-        node.get_logger().info('LEFT TABLE GATE PASSED: selected prism held outside shared area; idle objects verified; right arm stationary; one-shot continuation granted')
+        node.get_logger().info('LEFT TABLE GATE PASSED: verified poses and attachments; one-shot continuation granted')
         code=0
     except Exception as error:
         node.get_logger().error('LEFT TABLE GATE FAILED: '+str(error))

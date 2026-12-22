@@ -37,12 +37,24 @@ def setup(context):
     shutdown_on_success = LaunchConfiguration('shutdown_on_success').perform(context) == 'true'
     live = LaunchConfiguration('live').perform(context) == 'true'
     reuse_shelf_route = LaunchConfiguration('reuse_checked_shelf_route').perform(context) == 'true'
+    reduce_table_timing_points = LaunchConfiguration('reduce_table_timing_points').perform(context) == 'true'
     headless = LaunchConfiguration('headless').perform(context) == 'true'
     coordinated_parking = LaunchConfiguration('coordinated_parking').perform(context) == 'true'
     staged_left = LaunchConfiguration('staged_left').perform(context) == 'true'
     defer_table_plan = LaunchConfiguration('defer_table_plan').perform(context) == 'true'
     occupied_table_probe = LaunchConfiguration('occupied_table_probe').perform(context) == 'true'
     clear_occupied_table = LaunchConfiguration('clear_occupied_table').perform(context) == 'true'
+    overlap = LaunchConfiguration('overlap').perform(context) == 'true'
+    pipeline = LaunchConfiguration('pipeline').perform(context) == 'true'
+    early = LaunchConfiguration('early_table').perform(context) == 'true'
+    if early and not pipeline:
+        raise ValueError('Early table approach requires pipeline mode')
+    if pipeline and (not overlap or staged_left or any(t['object_profile'] != 'prism60' for t in tasks)):
+        raise ValueError('Pipeline requires overlap and a prism60 queue without staged_left.')
+    if overlap:
+        if live or occupied_table_probe or len(tasks) < 2:
+            raise ValueError('Overlap requires a prepared queue of at least two tasks.')
+        coordinated_parking = True
     if live and (shutdown_on_success or staged_left or occupied_table_probe):
         raise ValueError('Live sessions require the standard sequential transfer.')
     if staged_left and not coordinated_parking:
@@ -61,10 +73,15 @@ def setup(context):
               'tasks':[{key:t[key] for key in ('id','object_id','object_profile','source','target')} for t in tasks],
               'input_sha256':hashlib.sha256(source_bytes).hexdigest()}
     status['coordinated_parking'] = coordinated_parking
+    if overlap:
+        status['mode'] = 'paired_pickups'
+        status['pipeline'] = pipeline
+        status['early_table'] = early
     status['staged_left'] = staged_left
     status.update(defer_table_plan=defer_table_plan,occupied_table_probe=occupied_table_probe)
     status['clear_occupied_table'] = clear_occupied_table
     status['reuse_checked_shelf_route'] = reuse_shelf_route
+    status['reduce_table_timing_points'] = reduce_table_timing_points
     def persist():
         status['elapsed_s'] = round(time.monotonic()-start,3)
         write_json(final_state,inventory.data);write_json(report,status)
@@ -116,6 +133,11 @@ def setup(context):
                    (binding['gazebo_contact_topic'],binding['object_contact_topic'])]
     actions.append(Node(package='ros_gz_bridge',executable='parameter_bridge',output='screen',arguments=bridge_args,remappings=remaps))
     expected = {r['object_id']:r for r in records}
+    paired_action = f'/prism_queue/session_{session}/paired_motion'
+    if overlap:
+        actions.append(Node(package='fr3_object_pick_test', executable='prism_queue_motion_executor',
+                            name='paired_motion', output='screen', parameters=[moveit.to_dict(),
+                            {'use_sim_time': True, 'queue_motion_action': paired_action}]))
     left_nodes,right_nodes,park_nodes = [],[],[]
     stage_starts = {}
     gate_services = [f'/prism_queue/session_{session}/task_{i}/continue_to_table' for i in range(len(tasks))]
@@ -134,15 +156,39 @@ def setup(context):
             record['wall_s'] = round(time.monotonic()-began, 3)
         status['stage_events'].append(record)
 
+    staging = {}
     def make_actors(index, task):
+        paired_left = overlap and index > 0
+        paired_right = overlap and index + 1 < len(tasks)
+        forecast = {}
+        if paired_left:
+            previous = tasks[index-1]
+            target = previous['target']
+            height = expected[previous['object_id']]['spec']['dimensions_m'][2]
+            destination, _ = cell_center(cfg, 2, int(target[3]), int(target[5]), height)
+            forecast = {'previous_object': previous['object_id'], 'previous_destination': destination}
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
+        if pipeline and paired_left:
+            tx, ty, tz = geometry['carry_target']
+            start_y = center[1] + .12
+            stop_y = geometry['carry_table_center'][1] - geometry['carry_table_size'][1]/2 - .14
+            if not start_y < stop_y < ty:
+                raise ValueError('Invalid pipeline staging geometry')
+            staging[index] = [center[0] + (tx-center[0])*(stop_y-start_y)/(ty-start_y), stop_y, tz]
+            forecast['pipeline_stop'] = staging[index]
         left_nodes.append(Node(package='fr3_object_pick_test',executable='prism_pick_test',name=f'queue_left_{index}',output='screen',
             parameters=params+[{'source_center':center,'support_z':surface,'stage':'table_place','force_timing_fallback':False,
-                                'pause_before_table':staged_left,'defer_table_plan':defer_table_plan,
-                                'table_wait_seconds':480 if clear_occupied_table else 60,
-                                'table_gate_service':gate_services[index]}]))
+                                'reduce_table_timing_points':reduce_table_timing_points,
+                                'pause_before_table':staged_left or paired_left,'defer_table_plan':defer_table_plan or paired_left,
+                                'queue_motion_action':paired_action if paired_left else '',
+                                'early_table':early and paired_left,
+                                'table_wait_seconds':600 if paired_left else (480 if clear_occupied_table else 60),
+                                'table_gate_service':gate_services[index], **forecast}]))
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
             parameters=params+[{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
+                                'queue_motion_action':paired_action if paired_right else '',
+                                'pipeline_carry':pipeline and paired_right,
+                                'early_table':early and paired_right,
                                 'reuse_checked_shelf_route':reuse_shelf_route}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
             parameters=params+[{'right_stage':'pick'}]))
@@ -151,6 +197,12 @@ def setup(context):
         current = status.get('current_task')
         if current and next(t for t in inventory.data['tasks'] if t['id']==current)['status']=='running':
             inventory.fail(current,session,reason)
+        if status.get('prefetched_task'):
+            pending = next(t for t in inventory.data['tasks'] if t['id']==status['prefetched_task'])
+            if pending['status'] == 'prepared':
+                pending.update(status='failed',scene_id=session,failure=reason)
+                inventory.data['cells'][pending['source']] = {'state':'unknown','object_id':None}
+                inventory.data['revision'] += 1
         if clearance_target and status.get('clearance_started'):
             inventory.data['cells'][clearance_target] = {'state':'unknown','object_id':None}
         inventory.data['needs_reconciliation'] = True
@@ -191,16 +243,31 @@ def setup(context):
         status['tasks'].append({key:task[key] for key in ('id','object_id','object_profile','source','target')})
         status.update(task_count=len(tasks), request_id=request['id'], request_error=None)
         return actor_handlers(index)+begin(index)
-    def start_gate(index, clearance_object=None):
-        suffix = 'check' if clearance_object else 'permit'
+    def start_gate(index, clearance_object=None, approach=False):
+        suffix = 'approach' if approach else ('check' if clearance_object else 'permit')
         manifest = folder/f'table_gate_{index}_{suffix}.json'
-        write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index],
+        extra = {}
+        if approach:
+            previous = tasks[index-1]
+            target = previous['target']
+            destination,_ = cell_center(cfg,2,int(target[3]),int(target[5]),.035)
+            extra = {'right_held':previous['object_id'], 'right_entry':[*destination[:2],destination[2]+.04]}
+        elif early:
+            center = geometry['place_center']
+            extra = {'above_pedestal':[*center[:2],center[2]+.02]}
+        write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index]+('/approach' if approach else ''),
             'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
-            'clearance_object':clearance_object})
+            'clearance_object':clearance_object,'pipeline_stop':staging.get(index),**extra})
         gate = Node(package='fr3_object_pick_test',executable='left_table_gate.py',name=f'queue_table_gate_{index}_{suffix}',
             output='screen',arguments=['--manifest',str(manifest)],parameters=[{'use_sim_time':True}])
-        callback = after_clearance_check if clearance_object else after_table_gate
+        callback = after_approach if approach else (after_clearance_check if clearance_object else after_table_gate)
         return [RegisterEventHandler(OnProcessExit(target_action=gate,on_exit=lambda event,ctx:callback(index,event,ctx))),gate]
+    def after_approach(index,event,context):
+        if context.is_shutdown:return []
+        status['stage_events'].append({'stage':'table_approach','task':index,'exit_code':event.returncode})
+        if event.returncode != 0:return fail(f'Table approach denied for task {index+1}')
+        persist()
+        return [LogInfo(msg=f'TABLE APPROACH VERIFIED: task {index+1}; release still blocked')]
     def after_clearance_check(index,event,context):
         if context.is_shutdown:
             return []
@@ -229,6 +296,11 @@ def setup(context):
         status['stage_events'].append({'stage':'left_table_gate','task':index,'exit_code':event.returncode})
         if event.returncode != 0:return fail(f'Left table gate failed for task {index+1}')
         gate_passed.add(index)
+        if overlap and index > 0:
+            previous = tasks[index-1]
+            inventory.succeed(previous['id'],session,source_empty=True,target_object_id=previous['object_id'])
+            inventory.start(tasks[index]['id'],session)
+            status.update(completed=index,current_task=tasks[index]['id'],prefetched_task=None)
         persist()
         return [LogInfo(msg=f'QUEUE LEFT TABLE GATE COMPLETE: task {index+1}')]
     def verify_node(index):
@@ -267,7 +339,7 @@ def setup(context):
         record_stage('left',index,event);persist()
         if event.returncode != 0:
             return fail(f'Left stage failed for task {index+1}')
-        if staged_left and index not in gate_passed:
+        if (staged_left or (overlap and index > 0)) and index not in gate_passed:
             return fail(f'Left stage ended without coordinator gate confirmation for task {index+1}')
         return [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}'),park_nodes[index] if coordinated_parking else right_nodes[index]]
     def after_park(index,event,context):
@@ -276,6 +348,11 @@ def setup(context):
         record_stage('park_left',index,event);persist()
         if event.returncode != 0:
             return fail(f'Coordinator left parking failed for task {index+1}')
+        if overlap and index+1 < len(tasks):
+            status['prefetched_task'] = tasks[index+1]['id']
+            persist()
+            return [LogInfo(msg=f'PAIRED PICKUP: left task {index+2}, right task {index+1}'),
+                    right_nodes[index],left_nodes[index+1]] + (start_gate(index+1,approach=True) if early else [])
         return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; starting right actor'),right_nodes[index]]
     def after_right(index,event,context):
         if context.is_shutdown:
@@ -289,6 +366,8 @@ def setup(context):
         record = expected[task['object_id']];target = task['target']
         center,surface = cell_center(cfg,2,int(target[3]),int(target[5]),record['spec']['dimensions_m'][2])
         record.update(cell=target,center=center,surface=surface,shelf_link='shelf_2_link',yaw=0.0)
+        if overlap and index+1 < len(tasks):
+            return start_gate(index+1)
         verify = verify_node(index+1)
         return [measure_start(verify,'verify',index+1),
                 RegisterEventHandler(OnProcessExit(target_action=verify,on_exit=lambda e,c,i=index+1:verification_done(i,e,c))),verify]
@@ -317,8 +396,12 @@ def generate_launch_description():
     return LaunchDescription([DeclareLaunchArgument('state'),DeclareLaunchArgument('report'),
         DeclareLaunchArgument('task_id',default_value=''),
         DeclareLaunchArgument('live',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('overlap',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('pipeline',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('early_table',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('shutdown_on_success',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('reuse_checked_shelf_route',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('reduce_table_timing_points',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('coordinated_parking',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('staged_left',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('defer_table_plan',default_value='false',choices=['true','false']),

@@ -19,6 +19,44 @@ class GateTests(unittest.TestCase):
 
     def test_valid_selected_object_and_idle_obstacle(self):validate_gate(*self.fixture())
 
+    def test_early_approach_requires_both_grasps_and_empty_table(self):
+        args=self.fixture()
+        args[0].update(pipeline_stop=[-.04,-.34,.8175],right_held='b',right_entry=[.14,.88,.54])
+        args[1]['a']=([-.04,-.34,.8175],[0,0,0,1])
+        args[1]['b']=([.14,.88,.54],[0,0,0,1])
+        args[4].insert(0,('b','right_fr3v2_hand_tcp'))
+        args[5]=set()
+        validate_gate(*args)
+        for fault in ('table','missing','wrong_hand','duplicate','stale'):
+            bad=copy.deepcopy(args)
+            if fault=='table':bad[1]['b'][0][1]=0
+            if fault=='missing':bad[4].pop(0)
+            if fault=='wrong_hand':bad[4][0]=('b','left_fr3v2_hand_tcp')
+            if fault=='duplicate':bad[5].add('b')
+            if fault=='stale':bad[2]['b']=-1
+            with self.assertRaises(ValueError):validate_gate(*bad)
+
+    def test_final_gate_above_pedestal_requires_released_right_object(self):
+        args=self.fixture()
+        args[0]['above_pedestal']=[0,0,.7175]
+        args[1]['a']=([0,0,.7175],[0,0,math.sqrt(.5),math.sqrt(.5)])
+        validate_gate(*args)
+        args[4].append(('b','right_fr3v2_hand_tcp'))
+        with self.assertRaises(ValueError):validate_gate(*args)
+        args[4].pop()
+        args[1]['a'][0][2]-=.02
+        with self.assertRaises(ValueError):validate_gate(*args)
+
+    def test_pipeline_requires_exact_stop_outside_shared_table(self):
+        args=self.fixture()
+        args[0]['pipeline_stop']=[-.04,-.34,.8175]
+        with self.assertRaises(ValueError):validate_gate(*args)
+        args[1]['a']=([-.04,-.34,.8175],[0,0,0,1])
+        validate_gate(*args)
+        for y in (-.21, float('nan')):
+            args[0]['pipeline_stop'][1]=y
+            with self.assertRaises(ValueError):validate_gate(*args)
+
     def test_wrong_missing_or_duplicate_attachment_rejected(self):
         for attachment in ([],[('b','left_fr3v2_hand_tcp')],[('a','right_fr3v2_hand_tcp')],
                            [('a','left_fr3v2_hand_tcp'),('b','right_fr3v2_hand_tcp')]):

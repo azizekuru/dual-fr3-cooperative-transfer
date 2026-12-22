@@ -1,5 +1,76 @@
 # Prizma aktarımı ve aynı oturumda sıralı görev kuyruğu
 
+## Eşzamanlı kavrama deneyi
+
+### Taşımayı da eşleştirme
+
+İki aşamalı masa iznini üç prizmayla denemek için aşağıdaki komutu kullan.
+
+```bash
+python3 src/fr3_task_interface/scripts/overlap_demo.py --early-table
+```
+
+Bu seçenek `--pipeline` davranışını iki ortak hareketle genişletir.
+Sağdaki prizmanın raf girişinde, soldakinin masa dışında ve kalan
+nesnelerin beklenen yerlerinde olduğu doğrulanır. İki kavrama bağlantısı
+ve kolların durduğu kontrol edilir. Sol kol masaya ilerlerken sağ kol
+raf içine iner. Sağ kol geri çekilirken sol kol nesneyi bırakma yüzeyinin
+20 mm üzerine getirir. Sağdaki yerleştirme ve güncel sahne doğrulanınca
+sol kol son inişe geçer. İlk izin raf kaydını değiştirmez.
+
+Hazır kuyrukla kullanmak için `task_menu` komutuna
+`--run-all --overlap --pipeline --early-table` ekle. Hareketler hâlâ
+eşleştirilir. Bir kol yolunu önce hazırladığında diğerini bekleyebilir.
+İki izin için raporlanan süreler bu planlama beklemelerini kapsamaz.
+
+### Masa dışında bekleyen sürüm
+
+Üç prizmayla ayrı bir deneme başlatmak için çalışma alanında ROS ve paket
+ortamlarını yükledikten sonra şu komutu çalıştır.
+
+```bash
+python3 src/fr3_task_interface/scripts/overlap_demo.py --pipeline
+```
+
+Hazırlanmış bir prizma kuyruğunda aynı seçenek `task_menu --run-all --overlap
+--pipeline` ile kullanılabilir. Her geçişte dört ortak harekete iki hareket
+daha eklenir. Sağ kol rafın önüne ilerlerken sol kol yükünü taşıma yüksekliğine
+getirir. Sağ kol bölmeye girerken sol kol nesnenin merkezini masa kenarının
+14 cm önüne taşır. Sağ kolun yerleştirmesi, bekleyen nesnenin konumu ve
+masanın boş olduğu doğrulanınca sol kol masaya giden son bölümü planlar.
+Bu sırada bekleme hâlâ mümkündür. Deneme komutu ortak hareket aşamalarının
+süresini ve masa izni bekleme sürelerini ayrı verir. Aşama sürelerine
+kontrolcülerin başlatılması ve sonuç bekleme de dahildir.
+
+### Standart eşzamanlı kavrama
+
+En az iki hazır görev içeren ayrı bir raf kaydıyla
+`ros2 run fr3_task_interface task_menu --state "$state" --run-all --overlap`
+komutunu kullan. Bu seçenek önceden hazırlanmış sırayı kullanır. İlk nesne
+masaya bırakılıp sol kol park ettikten sonra sağ kol masadaki nesneye,
+sol kol sıradaki raf nesnesine yaklaşır. Ortak yürütücü iki kolun yollarını
+aynı süreye getirir ve birleşik sahnede çarpışma kontrolü yapar.
+
+Her ardışık görev çifti için dört hareket eşleştirilir. Bunlar yaklaşma,
+kavrama konumuna giriş, kaldırma ve solda raftan çıkış ile sağda taşımanın
+bir bölümüdür. `PAIRED PASSED` satırında iki kolda da eklem konumu değişen
+örnek sayısı bulunur. Sol kol ikinci nesneyi tutarken sağ kol yerleştirmeyi
+bitirir. Masa ve raf kontrolleri geçince sol kol taşıma yolunu yeniden
+planlar. Son nesneyi sağ kol tek başına hedefe götürür.
+
+Eşzamanlı aşamada sol kol, önceki nesnenin hedefe ulaştığını varsayan
+geçici bir sahnede masaya taşıma ve bırakma yolunu sınar. En fazla üç
+uygun kavrama duruşu arasından kaldırma ve masaya geçiş boyunca eklem
+sınırlarına en fazla pay bırakanı seçer. Pay 0,10 radyana ulaştığında
+arama erken bitebilir. `PAIRED CARRY SELECTED` satırı bu tahmini gösterir.
+Masa boşaldığında ölçülen kavramayla yapılan ikinci kontrolde de 0,05
+radyan alt sınırı geçerlidir. Uygun yol bulunamazsa taşıma başlatılmaz.
+
+Raporun `mode` alanı `paired_pickups` olur. Başarı için tüm görevlerin ve
+son sahnenin doğrulanması gerekir. Deney hata verirse koşu klasöründeki
+`report.state.json` ve `report.json` dosyalarını incele. Ana raf kaydı
+yalnızca bütün kuyruk başarıyla tamamlandığında güncellenir.
+
 ## Aynı Gazebo oturumunda görev kuyruğu
 
 `prism_queue_sequential.launch.py`, hazırlanmış görevleri içeren bir raf
@@ -49,6 +120,14 @@ zamanlanmış raf bacakları saklanır. Her bacak için güncel eklem başlangı
 denetlenir. Uygun bacak `RIGHT SHELF LEG REUSED` olarak raporlanır.
 Bir bacak kontrolden geçmezse güncel sahnede yeniden planlanır ve
 `RIGHT SHELF LEG REPLANNED` yazılır. Varsayılan kip her bacağı yeniden planlar.
+
+`reduce_table_timing_points:=true`, sol kolun uzun ve düz yatay masa taşıma
+yolunun zamanlamasına daha az ara nokta verir. Ham yolun tamamı planlamada
+denetlenir. Zamanlanan yol, eklem aralıkları arasındaki örnekler dahil,
+çarpışma, nesne açıklığı ve Kartezyen sapma kontrollerinden geçer. Bir kontrol
+başarısızsa tam nokta dizisiyle zamanlama yeniden denenir. Raf içi kavrama,
+masaya iniş ve bırakma bu seçenekten etkilenmez. Hazırlık ve yürütme
+planlarının hangi yöntemle zamanlandığı loga yazılır.
 
 `coordinated_parking:=true` seçeneği sol park hareketini ayrı
 `prism_left_park` sürecine taşır: sol bırakma → koordinatörün park aşaması →

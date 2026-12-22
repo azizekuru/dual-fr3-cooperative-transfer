@@ -81,7 +81,7 @@
     right_.setBoxCollisions({{"shelf_2_link",true}});syncShelfAttachment(before);
     auto low=seat_goal_;low.z()+=.002;
     auto s=scene(right_);auto goal=boxTarget(s->getCurrentState(),low);
-    auto down=path(right_,s,goal,.015,true);execute(right_,down,true);right_.waitAt(&goal,.0002,.0015);
+    auto down=path(right_,s,goal,.015,true);execute(right_,down,true,early_table_);right_.waitAt(&goal,.0002,.0015);
     const auto squeezed=box_.fresh();hand_.command(true,width_,width_/2-.0002);
     const auto relaxed=box_.stable();
     require((fc::point(relaxed)-fc::point(squeezed)).norm()<.003 && bottom(relaxed)>=shelf_surface_-.0003,"Prism shifted during shelf grip relaxation");
@@ -105,7 +105,7 @@
     require(right_.scene().applyCollisionObject(object(p)),"Could not restore released shelf prism");shelfSupportWindow(1);
     goal=right_.group().getCurrentPose().pose;const Eigen::Vector3d out=-.12*(fc::rotation(goal)*Eigen::Vector3d::UnitZ());
     goal.position.x+=out.x();goal.position.y+=out.y();goal.position.z+=out.z();
-    auto retreat=path(right_,scene(right_),goal,.03);execute(right_,retreat,false);right_.waitAt(&goal,.001,.003);
+    auto retreat=path(right_,scene(right_),goal,.03);execute(right_,retreat,false,early_table_);right_.waitAt(&goal,.001,.003);
     right_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});right_.checkStartState("PRISM SHELF RELEASED");
     shelfSupportWindow(3);const auto final=box_.fresh();
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF PLACE PASSED: r%dc%d xy_error=%.3f mm release_slip=%.3f mm tilt=%.3f deg bottom_gap=%.4f mm final=(%.5f,%.5f,%.5f); gripper open and withdrawn; inventory unchanged",target_row_,target_col_,(fc::point(final)-seat_goal_).head<2>().norm()*1000,release_slip_*1000,shelfTilt(final)*180/M_PI,(bottom(final)-shelf_surface_)*1000,final.position.x,final.position.y,final.position.z);
