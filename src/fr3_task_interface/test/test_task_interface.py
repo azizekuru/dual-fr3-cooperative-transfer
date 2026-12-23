@@ -136,6 +136,17 @@ class StoreAndMenuTest(unittest.TestCase):
         self.assertEqual(inv.data['tasks'][0]['status'], 'prepared')
         self.assertEqual(inv.data['cells'], Inventory().data['cells'])
 
+    def test_coordinated_menu_requires_two_and_keeps_user_order(self):
+        answers = ['11', '2', 'r3c1', 'r3c2', '11', '2', 'r3c2', 'r2c1', '10', '11', '0']
+        with patch('builtins.input', side_effect=answers), patch('builtins.print'), \
+                patch('fr3_task_interface.menu.run_prepared') as run:
+            interactive(self.store, headless=True, reduce_table_timing_points=True)
+        run.assert_called_once_with(self.store, headless=True, reuse_shelf_route=True,
+                                    reduce_table_timing_points=True, overlap=True,
+                                    pipeline=True, early_table=True)
+        self.assertEqual([(t['source'], t['target']) for t in self.store.read().data['tasks']],
+                         [('s1r3c1', 's2r3c2'), ('s1r3c2', 's2r2c1')])
+
     def test_route_reuse_menu_toggle_applies_to_single_task_and_queue(self):
         task = self.store.update(lambda inv: inv.prepare('s1r3c1', 's2r3c2'))
         with patch('builtins.input', side_effect=['10', '8', '1', '9', '10', '9', '0']), \

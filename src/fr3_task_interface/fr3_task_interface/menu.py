@@ -59,8 +59,9 @@ def interactive(store, *, headless=False, reuse_shelf_route=False, reduce_table_
         print('Sol kolun masa taşıma zamanlama deneyi açık.')
     while True:
         print('\n1 Raf planı | 2 Görev hazırla | 3 Hazır görevler | 4 Görev iptal | 5 Dışa aktar')
-        print('6 Nesne bilgileri | 7 Nesne tanımı değiştir | 8 Tek görev çalıştır | 9 Tüm hazır görevleri çalıştır | 0 Çık')
-        print(f"10 Raf yolunu yeniden kullan ({'açık' if reuse_shelf_route else 'kapalı'})")
+        print('6 Nesne bilgileri | 7 Nesne tanımı değiştir | 8 Tek görev çalıştır | 9 Sırayla çalıştır')
+        print(f"10 Raf yolunu yeniden kullan ({'açık' if reuse_shelf_route else 'kapalı'})"
+              " | 11 Hazır görevleri koordineli çalıştır | 0 Çık")
         try:
             choice = input('Seçim: ').strip()
             if choice == '0':
@@ -126,8 +127,18 @@ def interactive(store, *, headless=False, reuse_shelf_route=False, reduce_table_
                              reduce_table_timing_points=reduce_table_timing_points)
             elif choice == '10':
                 reuse_shelf_route = not reuse_shelf_route
+            elif choice == '11':
+                tasks = show_tasks(store.read())
+                if len(tasks) < 2:
+                    print('Koordineli çalışma için 2 ile en az iki görev hazırla. Tek görev için 8’i seç.')
+                    continue
+                print('Sağ kol nesneyi taşırken sol kol sıradaki nesneyi alır. Masa erişimi sırayla yapılır.')
+                run_prepared(store, headless=headless, reuse_shelf_route=reuse_shelf_route,
+                             reduce_table_timing_points=reduce_table_timing_points,
+                             overlap=True, pipeline=True, early_table=True)
+                show_inventory(store.read())
             else:
-                print('0–10 arasında bir seçim yap.')
+                print('0–11 arasında bir seçim yap.')
         except (InventoryError, OSError) as error:
             print(f'İşlem yapılmadı: {error}')
 

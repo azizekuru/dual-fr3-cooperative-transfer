@@ -16,9 +16,11 @@ listeden görevi seç. Menü, geometriden 40 mm küp, 60 × 40 × 35 mm prizma
 veya 40 mm çaplı, 60 mm boylu silindir profilini seçer. Sahne dolu
 bölmelerdeki diğer nesneleri de içerir.
 
-`9 Tüm hazır görevleri çalıştır` görevleri hazırlanma sırasıyla tek Gazebo
-oturumunda yürütür. Her yerleştirmeden sonra sahnedeki tüm nesneler
-doğrulanır. Kuyruğun tamamı geçtiğinde sonuç raf kaydına tek seferde işlenir.
+`9 Sırayla çalıştır` görevleri hazırlanma sırasıyla tek Gazebo oturumunda
+yürütür. `11 Hazır görevleri koordineli çalıştır` için en az iki görev
+hazırla. Sağ kol masadaki nesneyi taşırken sol kol sıradaki nesneyi alır.
+Masa üzerindeki ortak alan için izin kontrolleri sürer. Her iki modda da
+kuyruğun tamamı doğrulandığında sonuç raf kaydına tek seferde işlenir.
 Hata veya kesintide menü önceki raf planını kullanmaya devam eder. Koşunun
 girdisi, kısmi ilerleme ve varsa doğrulama raporu `simulation_runs` altında
 kalır. Önceki bir Gazebo oturumu açıksa yeni görevi başlatmadan önce kapat.
@@ -33,6 +35,33 @@ deneysel zamanlamasını açar. Tek görev ve kuyruk bu ayarı koşu raporuna
 yazar. Sağ kol ayarı ayrıca seçilebilir.
 
 ## Görev kuyruğu ve kol koordinasyonu
+
+### Farklı bölmelere üç aktarım
+
+Çalışma alanının ana dizininde yukarıdaki ROS ortamını yükle. Önceki raf
+kayıtlarını korumak için ayrı bir klasör kullan.
+
+```bash
+mkdir -p log
+run=$(mktemp -d "$PWD/log/menu_cross_XXXXXX") &&
+ros2 run fr3_task_interface task_menu --profile mixed --state "$run/state.json" \
+  --reuse-shelf-route --reduce-table-timing-points
+```
+
+Her satır için menüde `2` seçip kaynak ve hedefi gir.
+
+| Nesne | Raf 1 | Raf 2 |
+|---|---|---|
+| Prizma 5 | r3c1 | r3c2 |
+| Silindir 6 | r3c2 | r2c1 |
+| Küp 4 | r2c2 | r4c1 |
+
+`3` ile sırayı kontrol et. `11` tüm hazır görevleri hemen başlatır.
+Başarıdan sonra menü toplam süreyi ve güncellenen rafları gösterir.
+Bu seçenek başlatma anındaki kuyruğu kullanır. Oturum sırasında yeni
+görev girmek için kullanılan `--live` ayrı çalışır.
+
+### Mantıksal kuyruk testi
 
 Kuyruğu sona kadar işleyen, ortak masa kullanımını ve kol aşamalarının
 örtüşmesini modelleyen yeni katman eklendi. Kullanım ve fiziksel bağlantı
