@@ -163,3 +163,7 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
     store.update(commit)
     for task in tasks:
         print(f"Aktarım doğrulandı. {task['source']} boş, {task['target']} dolu.")
+    elapsed = status.get('elapsed_s')
+    if isinstance(elapsed, (int, float)) and 0 <= elapsed < float('inf'):
+        minutes, seconds = divmod(round(elapsed, 1), 60)
+        print(f'{len(tasks)} aktarım tamamlandı. Toplam süre {int(minutes)} dakika {seconds:.1f} saniye.')
