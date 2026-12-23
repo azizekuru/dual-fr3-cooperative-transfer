@@ -9,6 +9,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <moveit/robot_state/attached_body.hpp>
+#include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit_msgs/msg/attached_collision_object.hpp>
 #include <shape_msgs/msg/solid_primitive.hpp>
 #include "fr3_cooperative_control/arm_motion.hpp"
@@ -209,7 +210,7 @@ class RightPick {
         "Planned right lift leaves upright vertical prism corridor");
     }
   }
-  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false) {
+  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false) {
     if(searchMode()) {
       auto start=s->getCurrentState();start.zeroVelocities();start.zeroAccelerations();s->setCurrentState(start);
     }
@@ -218,8 +219,12 @@ class RightPick {
     robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);
     for(const auto & p:points) {validate(s,*p,motion.names(),carry_path);t.addSuffixWayPoint(*p,0);}
     const robot_trajectory::RobotTrajectory raw(t,true);
-    if(!motion.timeWithRetry(t,scale,true)) {
-      RCLCPP_WARN(n_->get_logger(),"RIGHT PRISM TIMING FALLBACK: TOTG retries exhausted");
+    const bool timed=motion.timeWithRetry(t,scale,true);
+    // Only the empty 80 mm parking lift has this simulation-time budget.
+    constexpr double park_budget_s=30.;
+    const auto valid_lift=[&]{return t.getDuration()>0 && t.getDuration()<=park_budget_s;};
+    if(!timed || (park_lift && !valid_lift())) {
+      RCLCPP_WARN(n_->get_logger(),"PRISM TIMING FALLBACK: TOTG success=%d duration=%.3f s park_lift=%d",int(timed),timed?t.getDuration():0.,int(park_lift));
       t=prism_test::checkedTiming(raw,motion.tcp(),scale,[&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);});
     }
     try {
@@ -230,6 +235,7 @@ class RightPick {
       t=prism_test::checkedTiming(raw,motion.tcp(),scale,[&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);});
       for(size_t i=0;i<t.getWayPointCount();++i) validate(s,t.getWayPoint(i),motion.names(),carry_path);
     }
+    require(!park_lift || valid_lift(),"Left parking lift timing outside budget after checked fallback");
     const auto & end=t.getLastWayPoint().getGlobalLinkTransform(motion.tcp());
     require((end.translation()-fc::point(target)).norm()<.00005 && Eigen::Quaterniond(end.rotation()).angularDistance(fc::rotation(target))<.003,
       "Right prism timed endpoint diverged");
@@ -275,7 +281,7 @@ class RightPick {
     try {
       const auto deadline=Wall::now()+(pair ? 310s : 125s);
       while(result.wait_for(100ms)!=std::future_status::ready) {
-        require(Wall::now()<deadline,"Right prism execution wall timeout");if(holding) held();else if(released_) releasedSample();else resting();
+        require(Wall::now()<deadline,motion.names().group==left_names_.group?"Left parking execution wall timeout":"Right prism execution wall timeout");if(holding) held();else if(released_) releasedSample();else resting();
         if(!waiting_left_joints_.empty()) {
           const auto observed=motion.group().getCurrentState(1);
           require(bool(observed),"Waiting left-arm state became unavailable");
@@ -303,12 +309,17 @@ class RightPick {
     require(!external_left_parking_,"Left parking belongs to the coordinator in external mode");
     left_.checkStartState("LEFT BEFORE RIGHT PRISM PICK");
     auto s=scene(left_);Pose up=left_.group().getCurrentPose().pose;up.position.z+=.08;
-    auto lift=path(left_,s,up,.08);const auto raised=lift.getLastWayPoint();
+    auto lift=path(left_,s,up,.08,false,true);const auto raised=lift.getLastWayPoint();
     auto & g=left_.group();g.setStartState(raised);g.setJointValueTarget(std::vector<double>{0,-.785,0,-2.356,0,1.571,.785});
     fc::Group::Plan parking;require(g.plan(parking)==moveit::core::MoveItErrorCode::SUCCESS,"Left parking plan rejected");
     checkPlan(left_,s,parking,raised);g.setStartStateToCurrentState();
-    RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: 80 mm raise then ready; placed prism remains collision-checked");
-    execute(left_,lift,false);left_.waitAt(&up,.001,.003);execute(left_,parking.trajectory,false);left_.waitAt(nullptr);
+    const auto & ready=parking.trajectory.joint_trajectory.points;
+    require(!ready.empty(),"Empty left parking trajectory");
+    RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: lift=%.3f s (%zu points), ready=%.3f s",
+      lift.getDuration(),lift.getWayPointCount(),rclcpp::Duration(ready.back().time_from_start).seconds());
+    execute(left_,lift,false);left_.waitAt(&up,.001,.003);
+    RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK LIFT VERIFIED: returning to ready");
+    execute(left_,parking.trajectory,false);left_.waitAt(nullptr);
     resting();RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PASSED");
   }
   void verifyLeftParked() {
@@ -381,8 +392,30 @@ class RightPick {
     }
     return leg;
   }
+  // Discard expensive dead ends on a private scene. No coarse trajectory is
+  // retained or sent to a controller. Selected profiles still run path() in full.
+  void screenLeg(const Scene & s,const Pose & goal,size_t index) {
+    auto state=s->getCurrentState();
+    const auto * group=state.getJointModelGroup(names_.group);
+    Eigen::Isometry3d target=Eigen::Isometry3d::Identity();
+    target.translation()=fc::point(goal);target.linear()=fc::rotation(goal).toRotationMatrix();
+    std::vector<moveit::core::RobotStatePtr> points;
+    const auto valid=[&](moveit::core::RobotState * p,const moveit::core::JointModelGroup * g,const double * q) {
+      p->setJointGroupPositions(g,q);p->update();
+      return p->satisfiesBounds(g) && fc::ArmMotion::jointLimitMargin(*p,g)>=.05 &&
+        !s->isStateColliding(*p,names_.group);
+    };
+    const double fraction=moveit::core::CartesianInterpolator::computeCartesianPath(
+      &state,group,points,state.getLinkModel(names_.tcp),target,true,
+      moveit::core::MaxEEFStep(.003,.025),moveit::core::CartesianPrecision{.0001,.001,.0001},
+      valid,kinematics::KinematicsQueryOptions());
+    if(fraction<.999 || points.size()<2)
+      throw std::runtime_error("Lower shelf screen stopped at leg "+std::to_string(index+1));
+    s->setCurrentState(*points.back());
+  }
   void searchRoute(const Scene & s,double height,double turn_x,double turn_y,double front_y,double yaw,
-    bool run=false,ShelfRoute * saved=nullptr) {
+    bool run=false,ShelfRoute * saved=nullptr,bool screen=false) {
+    require(!screen || (!run && !saved),"Screening cannot execute or cache motion");
     const auto box=s->getCurrentState().getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front();
     Eigen::Vector3d high=box.translation();high.z()=height;
     const Eigen::Vector3d turn(turn_x,turn_y,height);
@@ -396,6 +429,7 @@ class RightPick {
       const auto & tcp=state.getGlobalLinkTransform(names_.tcp);
       if((tcp.translation()-fc::point(target)).norm()<1e-6 &&
          Eigen::Quaterniond(tcp.rotation()).angularDistance(fc::rotation(target))<1e-6) return;
+      if(screen) {screenLeg(s,target,leg_index);return;}
       const auto plan_start=Wall::now();
       std::optional<robot_trajectory::RobotTrajectory> checked;
       if(run && saved && (*saved)[leg_index]) {
@@ -501,6 +535,18 @@ class RightPick {
                 profiles.insert(profiles.begin(),{.8175,.10,.30,.78});
                 profiles.insert(profiles.begin(),{.7575,.10,.25,.78});
               }
+              if(target_row_==4) {
+                // Vary the descent line independently of the fixed seat pose.
+                const std::array<double,4> lower{.7575,.10,.25,.74};
+                // Prefer the tested cube approach for r4c1 and keep the
+                // existing 0.78 m approach first for the r4c2 prism.
+                if(target_col_==1) profiles.insert(profiles.begin(),lower);
+                else profiles.push_back(lower);
+                for(double y:{.77,.68,.63,.60,.57}) {
+                  profiles.push_back({.7575,.10,.25,y});
+                  profiles.push_back({.7775,.05,.30,y});
+                }
+              }
               if(cylinder_) {
                 const auto nominal=profiles;
                 for(auto & profile:profiles) profile[0]+=dims_.z()/2-.0175;
@@ -511,6 +557,9 @@ class RightPick {
                 for(double yaw:{aligned,0.}) {
                   auto variant=carry->diff();
                   try {
+                    if(target_row_==4) {
+                      searchRoute(carry->diff(),profile[0],profile[1],profile[2],profile[3],yaw,false,nullptr,true);
+                    }
                     searchRoute(variant,profile[0],profile[1],profile[2],profile[3],yaw);
                     if(stage_=="shelf_place") probeShelfPlace(variant);
                     found=true;selected_route_={profile[0],profile[1],profile[2],profile[3],yaw};
@@ -731,6 +780,12 @@ int main(int argc,char **argv) {
     test->run();
 #endif
   }
-  catch(const std::exception &e){RCLCPP_ERROR(n->get_logger(),"PRISM RIGHT PICK TEST FAILED: %s",e.what());code=1;}
+  catch(const std::exception &e){
+#ifdef PRISM_LEFT_PARK_ACTOR
+    RCLCPP_ERROR(n->get_logger(),"PRISM LEFT PARK FAILED: %s",e.what());
+#else
+    RCLCPP_ERROR(n->get_logger(),"PRISM RIGHT PICK TEST FAILED: %s",e.what());
+#endif
+    code=1;}
   executor.cancel();spin.join();test.reset();rclcpp::shutdown();return code;
 }

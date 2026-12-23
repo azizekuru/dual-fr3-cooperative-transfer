@@ -2,6 +2,69 @@
 
 ## Eşzamanlı kavrama deneyi
 
+### Dolu rafta üç aktarım
+
+```bash
+python3 src/fr3_task_interface/scripts/overlap_demo.py --full-rack
+```
+
+Bu denemede Raf 1'in sekiz bölmesi dolu, Raf 2 boş başlar. Karma
+denemedeki aynı üç nesne aynı sırayla taşınır. Diğer beş nesne
+planlama sahnesinde engel olarak kalır. Her deneme için ayrı bir
+`log/full_rack_*` klasörü açılır. Penceresiz deneme için `--headless` ekle.
+
+Sekiz aktarım denemesi için `--full-rack` yerine `--all-eight` kullan.
+İlk üç görevden sonra r2c2, r4c1, r4c2, r1c1 ve r1c2 sırasıyla aynı
+numaralı hedeflere taşınır. `log/eight_overlap_*` altında görev kaydı,
+son raf durumu ve 56 ortak hareket kontrol edilir. Bu senaryoda sabit
+kalan nesne olmadığı için beş komşuya özel izleme çalışmaz.
+
+Alt sıra geçişini tek başına denemek için:
+
+```bash
+python3 src/fr3_task_interface/scripts/overlap_demo.py --lower-pair
+```
+
+Bu deneme yeni bir Gazebo oturumunda başlar. Raf 2'nin ikinci ve üçüncü
+satırları baştan doludur. İlk dört görev çalıştırılmaz ve başarı sayılmaz.
+Raf 1'den r4c1 küpü ve r4c2 prizması karşı raftaki aynı bölmelere gider.
+İki aktarım ve sekiz ortak hareket beklenir. Sonuçlar `log/lower_pair_*`
+altındadır. Önceki oturumun eklem durumları ve küçük konum sapmaları
+yeniden üretilmez.
+
+Sağ kol dördüncü sıra için iniş öncesinde r4c1'de y=0.74 m, r4c2'de
+y=0.78 m adayını önce dener. 3 mm adımlı ön tarama yalnızca aday eler.
+Kumandaya gönderilecek hareketler ayrıntılı yol, çarpışma, yerleştirme
+ve geri çekilme kontrollerinden geçer. Raf konumları değişmez.
+
+`neighbors.json` ilk ve son sahne doğrulaması arasında seçilmeyen
+nesnelerin ölçülen en büyük yer değiştirmesini (`drift_mm`), destek
+temaslarını ve veri aralıklarını kaydeder. Beklenen tabla dışında
+bir temas, başlangıca göre en az 3 mm hareket veya en az 1 saniyelik
+veri kesintisi komşu kontrolünü başarısız kılar. İzleyici sadece
+gözlem yapar. Hareketleri durdurmaz. Sonuç, Gazebo'dan alınabilen
+örneklerle sınırlıdır. Aktarım sonucu ile komşu kontrolünü ayrı değerlendir.
+
+### Karma nesnelerle deneme
+
+ROS ve çalışma alanı ortamlarını yükledikten sonra çalışma alanının kökünde çalıştır.
+
+```bash
+python3 src/fr3_task_interface/scripts/overlap_demo.py --mixed
+```
+
+Bu seçenek iki aşamalı masa kontrolünü otomatik açar. Ayrı bir raf kaydında
+yalnızca üç kaynak bölme doludur. Sırasıyla r3c1'deki 60 × 40 × 35 mm
+prizma, r3c2'deki 40 mm çaplı ve 60 mm yüksekliğindeki silindir,
+r2c1'deki 40 mm küp ikinci rafın aynı numaralı bölmelerine taşınır.
+Penceresiz çalıştırmak için `--headless` ekle. Deneme kayıtları
+`log/mixed_overlap_*` altında tutulur. Kayıtlı kullanıcı görevleri değişmez.
+
+Her görev için masaya yaklaşma ve bırakma yüksekliği o nesnenin ölçülerinden
+alınır. Sağ kolun raf girişindeki konumu ise önceki görevin nesnesine göre
+kontrol edilir. Bu deneme tek bir sıralamayı sınar. Diğer bölme ve şekil
+eşleşmeleri ayrıca sınanmalıdır.
+
 ### Taşımayı da eşleştirme
 
 İki aşamalı masa iznini üç prizmayla denemek için aşağıdaki komutu kullan.

@@ -49,8 +49,8 @@ def setup(context):
     early = LaunchConfiguration('early_table').perform(context) == 'true'
     if early and not pipeline:
         raise ValueError('Early table approach requires pipeline mode')
-    if pipeline and (not overlap or staged_left or any(t['object_profile'] != 'prism60' for t in tasks)):
-        raise ValueError('Pipeline requires overlap and a prism60 queue without staged_left.')
+    if pipeline and (not overlap or staged_left or any(t['object_profile'] not in ('prism60','cube40','cylinder40') for t in tasks)):
+        raise ValueError('Pipeline requires overlap and supported objects without staged_left.')
     if overlap:
         if live or occupied_table_probe or len(tasks) < 2:
             raise ValueError('Overlap requires a prepared queue of at least two tasks.')
@@ -157,6 +157,7 @@ def setup(context):
         status['stage_events'].append(record)
 
     staging = {}
+    pedestal_wait = {}
     def make_actors(index, task):
         paired_left = overlap and index > 0
         paired_right = overlap and index + 1 < len(tasks)
@@ -169,7 +170,11 @@ def setup(context):
             forecast = {'previous_object': previous['object_id'], 'previous_destination': destination}
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         if pipeline and paired_left:
-            tx, ty, tz = geometry['carry_target']
+            # Use the same height-dependent targets as the left motion node.
+            carry = next(p for p in params if isinstance(p,dict) and 'carry_target' in p)
+            tx, ty, tz = carry['carry_target']
+            px, py, pz = carry['place_center']
+            pedestal_wait[index] = [px, py, pz+.02]
             start_y = center[1] + .12
             stop_y = geometry['carry_table_center'][1] - geometry['carry_table_size'][1]/2 - .14
             if not start_y < stop_y < ty:
@@ -250,11 +255,11 @@ def setup(context):
         if approach:
             previous = tasks[index-1]
             target = previous['target']
-            destination,_ = cell_center(cfg,2,int(target[3]),int(target[5]),.035)
+            height = expected[previous['object_id']]['spec']['dimensions_m'][2]
+            destination,_ = cell_center(cfg,2,int(target[3]),int(target[5]),height)
             extra = {'right_held':previous['object_id'], 'right_entry':[*destination[:2],destination[2]+.04]}
         elif early:
-            center = geometry['place_center']
-            extra = {'above_pedestal':[*center[:2],center[2]+.02]}
+            extra = {'above_pedestal':pedestal_wait[index]}
         write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index]+('/approach' if approach else ''),
             'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
             'clearance_object':clearance_object,'pipeline_stop':staging.get(index),**extra})
