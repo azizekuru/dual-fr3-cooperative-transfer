@@ -106,8 +106,8 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
             profile = transfer_profile(spec)
         except ValueError as error:
             raise InventoryError(f"{spec['label']}: {error}") from error
-        if pipeline and profile != 'prism60':
-            raise InventoryError('Bu deney yalnızca 60 mm prizmalar için kullanılabilir.')
+        if pipeline and profile not in ('prism60', 'cube40', 'cylinder40'):
+            raise InventoryError('Bu deney prizma, küp ve silindir profillerini destekliyor.')
         steps.append((task, spec['label'], profile))
     expected_tasks = [{key: task[key] for key in ('id', 'object_id', 'source', 'target')}
                       | {'object_profile': profile} for task, _, profile in steps]

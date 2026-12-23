@@ -1,5 +1,6 @@
 """Exercise consecutive paired pickups in a private Gazebo session."""
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import re
@@ -7,44 +8,81 @@ import subprocess
 import tempfile
 
 from fr3_task_interface.inventory import Inventory
-from fr3_task_interface.objects import definition
+from fr3_task_interface.objects import definition, transfer_profile
 
 
-def prepare():
-    data = Inventory.initial_state()
-    data['objects'].clear()
-    for cell in data['cells'].values():
-        cell.update(state='empty', object_id=None)
+MIXED_PROFILES = ('prism60', 'cylinder40', 'cube40')
+
+
+def prepare(mixed=False, full_rack=False, all_eight=False, lower_pair=False):
+    full_rack = full_rack or all_eight or lower_pair
+    mixed = mixed or full_rack
+    data = Inventory.initial_state('mixed' if mixed else 'cubes')
     cells = ('r3c1', 'r3c2', 'r2c1')
+    for key, slot in data['cells'].items():
+        if slot['object_id'] and (not full_rack or key[2:] in cells):
+            del data['objects'][slot['object_id']]
+            slot.update(state='empty', object_id=None)
     for index, cell in enumerate(cells, 1):
-        name = f'prism_{index:02d}'
-        data['objects'][name] = definition('prism60')
+        profile = MIXED_PROFILES[index-1] if mixed else 'prism60'
+        name = f'{profile.rstrip("0123456789")}_{index:02d}'
+        data['objects'][name] = definition(profile)
         data['cells']['s1' + cell].update(state='occupied', object_id=name)
+    if lower_pair:
+        # Recreate the obstacles before tasks 5 and 6, without marking earlier
+        # transfers successful or modifying a previous session.
+        for cell in (*cells, 'r2c2'):
+            slots = data['cells']
+            slots['s1'+cell], slots['s2'+cell] = slots['s2'+cell], slots['s1'+cell]
+        cells = ('r4c1', 'r4c2')
     inventory = Inventory(data)
+    if all_eight:
+        cells += ('r2c2', 'r4c1', 'r4c2', 'r1c1', 'r1c2')
     for cell in cells:
         inventory.prepare('s1' + cell, 's2' + cell)
     return inventory.data
 
 
-def check(run, report, expected_count=3, pipeline=False, early_table=False):
+def check(run, report, expected_count=3, pipeline=False, early_table=False, mixed=False, initial=None):
     status = json.loads(report.read_text())
     count = status['task_count']
+    if mixed and tuple(t['object_profile'] for t in status['tasks'][:3]) != MIXED_PROFILES:
+        raise ValueError('Karma görevde beklenen nesne sırası doğrulanamadı.')
     if (status['mode'] != 'paired_pickups' or count != expected_count or
             status.get('pipeline', False) is not pipeline or
             status.get('early_table', False) is not early_table or
             status['status'] != 'succeeded' or status['completed'] != count):
         raise ValueError(status.get('failure') or 'Görev kuyruğu tamamlanmadı.')
+    if initial is not None:
+        final = json.loads((run / 'state.json').read_text())
+        if final['needs_reconciliation'] or len(status['tasks']) != expected_count or len(initial['tasks']) != expected_count:
+            raise ValueError('Raf kaydı veya görev sayısı doğrulanamadı.')
+        for task, actual in zip(initial['tasks'], status['tasks']):
+            name = task['object_id']
+            if (any(task[k] != actual[k] for k in ('object_id', 'source', 'target')) or
+                    actual['object_profile'] != transfer_profile(initial['objects'][name]) or
+                    final['cells'][task['source']]['state'] != 'empty' or
+                    final['cells'][task['target']]['state'] != 'occupied' or
+                    final['cells'][task['target']]['object_id'] != name):
+                raise ValueError(f'{name} için raf sonucu görevle uyuşmuyor.')
     records = []
     phases = 8 if early_table else (6 if pipeline else 4)
     release_waits = []
     release_start = None
     starts, durations, waits = {}, [], []
     waiting = None
+    first_stamp = last_stamp = None
+    reliable = True
     with (run / 'run.log').open() as stream:
         for line in stream:
             stamp = re.search(r'\[INFO\]\s+\[(\d+\.\d+)\]', line)
             if stamp:
                 now = float(stamp.group(1))
+                if first_stamp is None:
+                    first_stamp = now
+                if last_stamp is not None and now < last_stamp - 1:
+                    reliable = False
+                last_stamp = now
                 start = re.search(r'PAIRED START: segment=(\d+)', line)
                 if start:
                     starts[int(start.group(1))] = now
@@ -75,6 +113,9 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False):
         expected.extend(('segment', index * phases + offset) for offset in range(phases))
     if records != expected:
         raise ValueError('Görev geçişleri veya ortak hareket kayıtları eksik ya da sırasız.')
+    if first_stamp is not None and last_stamp - first_stamp > status['elapsed_s'] + 1:
+        reliable = False
+    reliable = reliable and all(0 <= t <= status['elapsed_s'] for t in durations + waits + release_waits)
     if early_table:
         events = [(e['stage'],e['task'],e['exit_code']) for e in status['stage_events']
                   if e['stage'] in ('table_approach','left_table_gate')]
@@ -82,11 +123,14 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False):
             raise ValueError('Masaya yaklaşma veya bırakma doğrulaması eksik.')
         if len(release_waits) != count-1 or len(waits) != count-1:
             raise ValueError('İzin süreleri eksik.')
-        print('Bırakma izni bekleme süreleri (s)', [round(t, 1) for t in release_waits])
+        if reliable:
+            print('Bırakma izni bekleme süreleri (s)', [round(t, 1) for t in release_waits])
     print(f"{count}/{count} aktarım, {count - 1} geçiş, {phases*(count-1)} ortak hareket doğrulandı.")
-    if len(durations) == phases*(count-1) and min(durations) >= 0:
+    if not reliable or sum(durations) > status['elapsed_s']:
+        print('Kayıt saatleri görev süresiyle tutarsız. Ortak hareket süresi hesaplanamadı.')
+    elif len(durations) == phases*(count-1):
         print(f"Eşleştirilmiş aşamaların toplam süresi {sum(durations):.1f} saniye")
-    if len(waits) == count-1 and min(waits) >= 0:
+    if reliable and len(waits) == count-1 and min(waits) >= 0:
         print("Sol kolun masa izni bekleme süreleri (s)", [round(t, 1) for t in waits])
     print(f"Toplam süre {status['elapsed_s']:.1f} saniye")
 
@@ -94,15 +138,30 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--headless', action='store_true')
+    rack = parser.add_mutually_exclusive_group()
+    rack.add_argument('--full-rack', action='store_true', help='sekiz dolu bölmeden üç nesne seç ve kalan beşini izle')
+    rack.add_argument('--all-eight', action='store_true', help='sekiz nesneyi aynı numaralı hedeflere taşı')
+    rack.add_argument('--lower-pair', action='store_true', help='ilk dört hedef doluyken alt sıradaki küp ve prizmayı taşı')
+    parser.add_argument('--mixed', action='store_true', help='prizma, silindir ve küple iki aşamalı masa iznini dene')
     parser.add_argument('--pipeline', action='store_true')
     parser.add_argument('--early-table', action='store_true', help='iki aşamalı masa iznini dene')
     args = parser.parse_args()
+    if args.full_rack or args.all_eight:
+        args.mixed = True
+    if args.lower_pair and args.mixed:
+        parser.error('--lower-pair kendi nesne sırasını kullanır.')
+    if args.mixed or args.lower_pair:
+        args.early_table = True
     if args.early_table:
         args.pipeline = True
     Path('log').mkdir(exist_ok=True)
-    run = Path(tempfile.mkdtemp(dir='log', prefix='three_overlap_')).resolve()
+    prefix = 'full_rack_' if args.full_rack else ('mixed_overlap_' if args.mixed else 'three_overlap_')
+    if args.lower_pair:
+        prefix = 'lower_pair_'
+    run = Path(tempfile.mkdtemp(dir='log', prefix='eight_overlap_' if args.all_eight else prefix)).resolve()
     state = run / 'state.json'
-    state.write_text(json.dumps(prepare(), indent=2))
+    data = prepare(args.mixed,args.full_rack,args.all_eight,args.lower_pair)
+    state.write_text(json.dumps(data, indent=2))
     print(f'Deneme klasörü {run}', flush=True)
     command = ['ros2', 'run', 'fr3_task_interface', 'task_menu', '--state', str(state),
                '--run-all', '--overlap', '--reuse-shelf-route', '--reduce-table-timing-points']
@@ -112,12 +171,18 @@ def main():
         command.append('--pipeline')
     if args.early_table:
         command.append('--early-table')
-    with (run / 'run.log').open('w', buffering=1) as log, subprocess.Popen(
+    watch = nullcontext(None)
+    if args.full_rack:
+        from idle_watch import observe
+        watch = observe(run,data)
+    with watch as event, (run / 'run.log').open('w', buffering=1) as log, subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
         try:
             for line in process.stdout:
                 log.write(line)
-                if any(marker in line for marker in ('PAIRED', 'PLACE PASSED', 'FAILED', 'GATE COMPLETE',
+                if event:
+                    event(line)
+                if any(marker in line for marker in ('Gazebo görevi', 'PAIRED', 'PLACE PASSED', 'FAILED', 'GATE COMPLETE',
                                                      'QUEUE START', 'doğrulandı', 'İşlem yapılmadı', '[ERROR]')):
                     print(line, end='', flush=True)
         except KeyboardInterrupt:
@@ -129,7 +194,9 @@ def main():
         if process.wait():
             raise SystemExit(f'Deneme başarısız. Ayrıntılar {run}/run.log')
     report, = run.glob('simulation_runs/*/report.json')
-    check(run, report, pipeline=args.pipeline, early_table=args.early_table)
+    count = 2 if args.lower_pair else (8 if args.all_eight else 3)
+    check(run, report, expected_count=count, pipeline=args.pipeline,
+          early_table=args.early_table, mixed=args.mixed, initial=data)
 
 
 if __name__ == '__main__':

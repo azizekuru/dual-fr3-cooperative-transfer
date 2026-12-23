@@ -105,6 +105,7 @@ class Test {
   double drift_=0,angle_=0;
   Pose initial_;
   bool carrying_=false;
+  bool source_cleared_=false;
   std::string stage_;
   bool reduce_table_timing_points_=false;
   bool pause_before_table_=false;
@@ -349,7 +350,14 @@ class Test {
     require(drift_<.005 && angle_<.0873,"Prism slipped or rotated in grasp");
     require(!contacts_.unexpected(),"Prism touched a non-finger robot link");
     require(contacts_.fingersFresh(1s),"Prism two-finger contact stale/missing");
-    require(bottom(p)>support_-.0003,"Prism penetrated source board");
+    // The source board only bounds the lift and level shelf exit. After
+    // clearance the upper rows are higher than the shared transfer path.
+    if(!source_cleared_) {
+      require(bottom(p)>support_-.0003,"Prism penetrated source board");
+    } else {
+      const double half_y=halfExtents(fc::rotation(p).toRotationMatrix()).y();
+      require(p.position.y-half_y>front_+.005,"Held object returned to source rack");
+    }
     if(!carrying_ && bottom(p)>support_+.002) {contacts_.setCarrying(true);carrying_=true;}
     require(!contacts_.carryContact(),"Carried prism touched an obstacle");
     require(!contacts_.robotTouched("TABLE"),"Robot contacted table or pedestal");
@@ -785,6 +793,9 @@ public:
     RCLCPP_INFO(n_->get_logger(),"PRISM RETREAT HOLD PASSED: exit=%.3f mm front_clearance=%.3f mm hold=3 sim s max_drift=%.3f mm max_angle=%.3f deg final=(%.5f, %.5f, %.5f); gripper stays closed; inventory unchanged",
       moved.y()*1000,clearance*1000,drift_*1000,angle_*180/M_PI,final.position.x,final.position.y,final.position.z);
     if(stage_=="retreat") return;
+    require(final.position.y-halfExtents(fc::rotation(final).toRotationMatrix()).y()>front_+.05,
+            "Source clearance lost during exit hold");
+    source_cleared_=true;
     if(pipeline_) {
       table_monitor_=true;monitor();
       Eigen::Vector3d high=fc::point(final);high.z()=stop_.z();
