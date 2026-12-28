@@ -232,6 +232,210 @@ Bağdaştırıcının sorumlulukları:
 Başarılı doğrulama nesneyi tek kimliğiyle kaynaktan hedefe taşır. Nesneler için şekil ve
 boyut bilgileri ayrıdır; sonraki aşamada farklı şekil/kavrama tanımları buraya eklenebilir.
 
+## İki nesneli süre karşılaştırması
+
+Aynı Gazebo oturumunda önce silindir (r3c2 → r4c1), sonra küp (r1c1 → r4c2)
+taşınır. Her komut yeni bir oturum ve bağımsız bir raf kaydı oluşturur.
+İki paketi derledikten sonra çalışma alanında sırayla çalıştırın.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/local_setup.bash
+source log/prism_install/local_setup.bash
+python3 src/fr3_task_interface/scripts/profile_pair.py
+python3 src/fr3_task_interface/scripts/profile_pair.py --faster-shelf-transit
+python3 src/fr3_task_interface/scripts/profile_pair.py --faster-shelf-transit --reduce-shelf-timing-points
+python3 src/fr3_task_interface/scripts/profile_pair.py --faster-shelf-transit --reduce-shelf-timing-points --faster-free-motion
+```
+
+Görsel karşılaştırma için tüm komutlara `--gui` ekleyin.
+Deneysel seçenek sağ kolun altı parçalı raf yolunda yalnızca ortadaki
+dört parçanın hız ölçeğini 0,03'ten 0,045'e çıkarır. Varsayılan kapalıdır.
+
+`--reduce-shelf-timing-points` sağ kolun raf önüne yaklaşma ve indirme
+hareketlerinde yönelim sabitse ve mesafe 30 cm'yi aşıyorsa zamanlama
+hesabında her sekizinci noktayı ve son noktayı kullanır. İlk yolun tamamı
+kontrol edilir. Zamanlanmış yol ara örneklerle yeniden denetlenir. Kontrol
+başarısız olursa tam nokta kümesiyle hesap yapılır. Bu seçenek de varsayılan
+olarak kapalıdır ve hız ölçeğinden bağımsızdır.
+
+`--faster-free-motion` boş elle yapılan serbest yaklaşma, başlangıç duruşuna
+dönüş ve park planlarında MoveIt hız ölçeğini 0,15'ten 0,30'a, ivme ölçeğini
+0,10'dan 0,20'ye çıkarır. Hassas giriş, kavrama, taşıma ve bırakma sürelerini
+ayrı hesaplayan kod korunur. Eşzamanlı hareketlerde uzun süren kol ortak
+süreyi belirler. Bu seçenek varsayılan olarak kapalıdır. Görev menüsünde
+`--run-all` ile kullanılabilir.
+
+### Deneysel hız ayarı
+
+`profile_pair.py` ve `task_menu --run-all` için `--speed-stage1`, boş kolun
+hız ve ivme ölçeklerini 0,45 ve 0,30 yapar. Sağ kolun altı parçalı raf yolunun
+ortadaki dört parçasında ölçek 0,06 olur. İlk yükselme ve son giriş 0,03
+olarak kalır. Taşıma sırasında uç nokta hız sınırları değişmez.
+Bu seçenek `--faster-free-motion` ve `--faster-shelf-transit` değerlerine
+öncelik verir. Varsayılan olarak kapalıdır. Önceki hızlara dönmek için
+yalnızca önceki iki hız bayrağını kullanın.
+
+```bash
+python3 src/fr3_task_interface/scripts/profile_pair.py --speed-stage1 --reduce-shelf-timing-points --verify fast
+```
+
+### Nesne taşıma hız sınırları
+
+`--faster-carry` sol kolun masaya taşıma hareketlerinde ve sağ kolun raf
+yolunun ortadaki dört parçasında uç nokta sınırlarını 0,10 m/s ve 0,30 rad/s
+yerine 0,15 m/s ve 0,40 rad/s olarak ayarlar. Bu değerler üst sınırdır.
+Hassas masa hizalaması, raf içine giriş ve bırakma ayarları korunur.
+Seçenek varsayılan olarak kapalıdır. Etkisini ölçmek için aynı komutu
+bir kez bu seçenekle, bir kez de bu seçeneği kaldırarak çalıştırın.
+
+```bash
+python3 src/fr3_task_interface/scripts/profile_pair.py --speed-stage1 --reduce-shelf-timing-points --verify fast --faster-carry
+```
+
+### Küp için doğrudan raf yaklaşımı
+
+`--direct-cube` seçeneği `profile_pair.py` ve `task_menu --run-all` ile kullanılabilir.
+Varsayılan kapalıdır. Sağ kol bağımsız çalışırken 40 mm küp için raftan
+önce ilerlerken dönmeyi dener. Tek geçiş uygun değilse dönüşü bir ara
+noktanın iki yanındaki hareketlere dağıtır. Eşzamanlı
+kol hareketlerinde, masa boşaltma görevinde ve diğer şekillerde standart
+rota korunur. İki nesneli deneyde bu seçenek son nesneye uygulanır.
+
+Önce olağan rota doğrulanır. Küp kaldırıldıktan sonra ölçülen kavrama ile
+Kartezyen ters kinematik, çarpışma, eklem payı, diklik, rafa giriş, bırakma
+ve geri çekilme kontrolleri yapılır. Doğrudan yol bu aşamada reddedilirse
+standart rota yeniden kontrol edilir. Hareket başladıktan sonra hata olursa
+başlangıç konumuna göre planlanan yedek rotaya geçilmez.
+
+```bash
+python3 src/fr3_task_interface/scripts/profile_pair.py --speed-stage1 --reduce-shelf-timing-points --verify fast --faster-carry --direct-cube
+```
+
+`DIRECT CUBE IK QUALIFIED` satırında `turn_fraction=-1` tek geçişi,
+0 ile 1 arasındaki değerler ara noktaya kadar tamamlanan dönüş oranını
+gösterir. `DIRECT CUBE IK EXECUTED` yaklaşımın tamamlandığını gösterir. Görev sonucu
+ayrıca raf yerleşimine ve sahne doğrulamasına bağlıdır. `summary.json`
+içindeki `stage_totals_s.cube_leg_sim` küpün raf hareketleri için planlanan
+toplam simülasyon süresidir.
+
+### Gözlem süresi
+
+`profile_pair.py` ve `task_menu --run-all` varsayılan olarak `--verify full`
+kullanır. Aynı komuta `--verify fast` ekleyerek kısa gözlemle deneyin.
+Doğrudan kuyruk başlatılırken karşılığı `verify:=fast` olur.
+
+| Gözlem | full | fast |
+| --- | ---: | ---: |
+| Kaldırma ve taşıma sonrası elde tutma | 3 s | 0,6 s |
+| Her bir yüzey desteği kontrolü | 1 s | 0,3 s |
+| Geri çekilme sonrası yerleşim | 3 s | 0,6 s |
+
+Süreler Gazebo saatine göredir. Bu pencerelerdeki kontrol döngüsünün beklemesi
+100 ms'den 20 ms'ye iner. Sensörlerin yayın hızı değişmez. Kısa gözlem geç
+başlayan kaymayı kaçırabilir. Kararlılık testlerinde tam süreyi kullanın.
+İki modda da temas, konum, eğim ve son sahne kontrolleri uygulanır.
+
+`stage_totals_s.right_route_recheck` kaldırma sonrası rota kontrolünde geçen
+toplam süreyi gösterir. `event_counts.right_reduced_passed` ve
+`right_reduced_fallback` ön planlama dahil hesaplama sayılarını verir.
+
+`log/pair_profile_*/summary.json` dosyasında `scene_sim_s` iki sahne
+doğrulaması arasındaki simülasyon süresidir. `right_leg_sim` sağ kolun
+raf yolundaki planlı sürelerin toplamıdır. Aşama süreleri örtüşebilir.
+`clocks_consistent` yanlışsa gerçek zaman karşılaştırmasını tekrarlayın.
+Eklem hareketi tahminleri yaklaşık 50 ms aralıklarla iki kolun konumlarını
+karşılaştırır. Parmak hareketi bu hesaba girmez. 0,5 saniyeyi aşan örnek
+aralıkları ayrı tutulur. Yalnızca iki aktarımın da doğrulandığı koşuları
+karşılaştırın.
+
+### Silindirin bağımsız raf yaklaşımını ölçme
+
+ROS ve çalışma alanı yüklendikten sonra iki görevi ters sırada çalıştırın.
+
+```bash
+python3 src/fr3_task_interface/scripts/profile_pair.py --gui \
+  --speed-stage1 --faster-carry --reduce-shelf-timing-points --verify fast \
+  --direct-cube --cylinder-last --direct-cylinder
+```
+
+`--cylinder-last` önce küpü (r1c1 → r4c2), sonra silindiri (r3c2 → r4c1)
+taşır. Varsayılan sıra silindir ve küptür. `--direct-cylinder` seçeneği
+`task_menu --run-all` ile de kullanılabilir. Varsayılan olarak sağ kol eşzamanlı çalışırken
+veya sol kol bir nesneyle beklerken standart rota korunur.
+
+Yukarıdaki komuta `--paired-direct` eklemek ilk nesnede de doğrudan
+yaklaşımı dener. Sağ kol bileğini taşıma sırasında döndürür. Sol kolun
+eşleşen hareketleri için iki ayrı taşıma adımı korunur. Tek hamleli
+aday yalnızca bağımsız taşıma sırasında denenir. Menü komutunda bu
+seçenek için `--run-all --overlap --pipeline` ile birlikte
+`--direct-cube`, `--direct-cylinder` veya `--direct-prism` gereklidir.
+İlk nesne için `queue_right_0` satırlarında `EXECUTED` kaydını arayın.
+Standart rotaya dönüşle de görev başarılı olabilir.
+
+Silindirin doğrudan rotası yalnızca `DIRECT CYLINDER IK EXECUTED` kaydıyla
+doğrulanır. Adaylar kontrolleri geçmezse `FALLBACK` ile standart rota
+denenir. Yerleştirme sonucunu ayrıca kontrol edin. Karşılaştırma için
+aynı komutu yalnızca `--direct-cylinder` seçeneğini çıkararak tekrarlayın.
+`summary.json` içindeki `stage_totals_s.cylinder_leg_sim` sağ kolun
+silindiri rafa taşırken planlanan hareket sürelerini toplar.
+
+### Önce dikdörtgen prizma, sonra silindir
+
+```bash
+python3 src/fr3_task_interface/scripts/profile_pair.py --gui \
+  --speed-stage1 --faster-carry --reduce-shelf-timing-points --verify fast \
+  --prism-first --direct-prism --direct-cylinder --paired-direct
+```
+
+`--prism-first` ile ilk görev 60 × 40 × 35 mm prizmayı r3c1'den r4c2'ye,
+ikinci görev silindiri r3c2'den r4c1'e taşır. `--cylinder-last` ayrı bir
+küp-silindir senaryosudur. Karşılaştırma için `--prism-first` seçeneğini
+koruyup yalnızca `--paired-direct` seçeneğini çıkarın.
+
+Prizmanın dönüşü sırasında yönelime bağlı boyutları kullanılır.
+`DIRECT PRISM IK EXECUTED` kısa rotanın uygulandığını gösterir.
+`DIRECT PRISM IK FALLBACK` görülürse standart rota denenir. Hedef
+bölmeye yerleştirmeyi ayrıca `PRISM SHELF PLACE PASSED` ile doğrulayın.
+Prizmanın sağ kol raf hareketlerinin planlanan toplam süresi
+`summary.json` içinde `stage_totals_s.prism_leg_sim` alanındadır.
+
+### Tek oturumda üç farklı nesne
+
+```bash
+python3 src/fr3_task_interface/scripts/profile_pair.py --gui --trio \
+  --speed-stage1 --faster-carry --reduce-shelf-timing-points --verify fast \
+  --direct-prism --direct-cylinder --direct-cube --paired-direct
+```
+
+Deneme ayrı bir raf kaydıyla başlar. Prizma r3c1 → r4c2, silindir
+r3c2 → r4c1, küp r1c1 → r3c2 sırasıyla taşınır. Kaynaklar birinci,
+hedefler ikinci raftadır. `--trio` tek başına görev sırasını seçer.
+Standart rotaları ölçmek için son satırdaki dört seçeneği çıkarın.
+
+İlk geçişte sağ kol prizmayı taşırken sol kol silindiri alır.
+İkinci geçişte sağ kol silindiri taşırken sol kol küpü alır.
+Sağ kol son küpü tek başına yerleştirir. `summary.json` içinde
+`transitions_verified` her iki geçişte sekizer sıralı ortak hareketin
+ölçüldüğünü gösterir. Aktarım sonucu `result` alanındadır. Ölçümü
+yeniden incelemek için aynı betiğe `--summarize log/pair_profile_...`
+ile koşu dizinini verin.
+
+### Eşzamanlı kavrama girişi
+
+İki kolun boş tutucularla nesnelere yaklaştığı adımda normal zamanlama
+başarısız olursa sistem yolun her 8., 4. ve 2. noktasını alarak sırayla
+yeniden dener. Başlangıç ve bitiş noktaları korunur. Eklem sıçraması,
+doğrusal yoldan sapma ve çarpışma kontrollerini geçemeyen aday elenir.
+Hiçbiri geçmezse mevcut parçalı zamanlama kullanılır.
+
+Gazebo'da bu durumu sınamak için yukarıdaki ölçüm komutunun başına
+`FR3_TEST_ENTRY_RECOVERY=1` ekleyin. Bu tanılama, iki kolun eşzamanlı
+kavrama girişinde ilk zamanlama hesabını atlar. Normal hız ölçümlerinde
+bu değişkeni kullanmayın. `ENTRY TIMING RECOVERED` yeni hesabın kabul
+edildiğini, `PRISM TIMING FALLBACK` parçalı yönteme geçildiğini gösterir.
+Rapor bu olayları sol ve sağ kol için ayrı sayar.
+
 ## Test
 
 ```bash

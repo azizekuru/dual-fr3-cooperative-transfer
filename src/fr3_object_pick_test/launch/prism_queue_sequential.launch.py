@@ -37,6 +37,16 @@ def setup(context):
     shutdown_on_success = LaunchConfiguration('shutdown_on_success').perform(context) == 'true'
     live = LaunchConfiguration('live').perform(context) == 'true'
     reuse_shelf_route = LaunchConfiguration('reuse_checked_shelf_route').perform(context) == 'true'
+    faster_transit = LaunchConfiguration('faster_shelf_transit').perform(context) == 'true'
+    reduce_timing = LaunchConfiguration('reduce_shelf_timing_points').perform(context) == 'true'
+    faster_free = LaunchConfiguration('faster_free_motion').perform(context) == 'true'
+    speed_stage1 = LaunchConfiguration('speed_stage1').perform(context) == 'true'
+    faster_carry = LaunchConfiguration('faster_carry').perform(context) == 'true'
+    direct_cube = LaunchConfiguration('direct_cube').perform(context) == 'true'
+    direct_cylinder = LaunchConfiguration('direct_cylinder').perform(context) == 'true'
+    direct_prism = LaunchConfiguration('direct_prism').perform(context) == 'true'
+    paired_direct = LaunchConfiguration('paired_direct').perform(context) == 'true'
+    verify_mode = LaunchConfiguration('verify').perform(context)
     reduce_table_timing_points = LaunchConfiguration('reduce_table_timing_points').perform(context) == 'true'
     headless = LaunchConfiguration('headless').perform(context) == 'true'
     coordinated_parking = LaunchConfiguration('coordinated_parking').perform(context) == 'true'
@@ -47,6 +57,8 @@ def setup(context):
     overlap = LaunchConfiguration('overlap').perform(context) == 'true'
     pipeline = LaunchConfiguration('pipeline').perform(context) == 'true'
     early = LaunchConfiguration('early_table').perform(context) == 'true'
+    if paired_direct and not (pipeline and (direct_cube or direct_cylinder or direct_prism)):
+        raise ValueError('Paired direct approach requires pipeline and a direct shape option')
     if early and not pipeline:
         raise ValueError('Early table approach requires pipeline mode')
     if pipeline and (not overlap or staged_left or any(t['object_profile'] not in ('prism60','cube40','cylinder40') for t in tasks)):
@@ -68,6 +80,7 @@ def setup(context):
     if occupied_table_probe and tasks[0]['object_profile'] != 'prism60':
         raise ValueError('The occupied-table fixture experiment requires a prism task.')
     session = uuid.uuid4().hex;start = time.monotonic()
+    epoch = time.time()
     status = {'mode':'sequential_single_session','session_id':session,'status':'starting',
               'task_count':len(tasks),'completed':0,'stage_events':[],
               'tasks':[{key:t[key] for key in ('id','object_id','object_profile','source','target')} for t in tasks],
@@ -81,9 +94,21 @@ def setup(context):
     status.update(defer_table_plan=defer_table_plan,occupied_table_probe=occupied_table_probe)
     status['clear_occupied_table'] = clear_occupied_table
     status['reuse_checked_shelf_route'] = reuse_shelf_route
+    status['faster_shelf_transit'] = faster_transit
+    status['reduce_shelf_timing_points'] = reduce_timing
+    status['faster_free_motion'] = faster_free
+    status['speed_stage1'] = speed_stage1
+    status['faster_carry'] = faster_carry
+    status['direct_cube'] = direct_cube
+    status['direct_cylinder'] = direct_cylinder
+    status['direct_prism'] = direct_prism
+    status['paired_direct'] = paired_direct
+    status['verify'] = verify_mode
     status['reduce_table_timing_points'] = reduce_table_timing_points
     def persist():
         status['elapsed_s'] = round(time.monotonic()-start,3)
+        status['clock_elapsed_s'] = round(time.time()-epoch,3)
+        status['clock_disagreement_s'] = round(status['elapsed_s']-status['clock_elapsed_s'],3)
         write_json(final_state,inventory.data);write_json(report,status)
     first = tasks[0]
     moveit,_,folder,robot,world,_,_,_ = generate(int(first['source'][3]),int(first['source'][5]),int(first['target'][3]),int(first['target'][5]),first['object_id'],first['object_profile'])
@@ -154,6 +179,7 @@ def setup(context):
         began = stage_starts.pop((stage, index), None)
         if began is not None:
             record['wall_s'] = round(time.monotonic()-began, 3)
+            record['start_offset_s'] = round(began-start, 3)
         status['stage_events'].append(record)
 
     staging = {}
@@ -169,6 +195,8 @@ def setup(context):
             destination, _ = cell_center(cfg, 2, int(target[3]), int(target[5]), height)
             forecast = {'previous_object': previous['object_id'], 'previous_destination': destination}
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
+        params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
+                            'speed_stage1': speed_stage1, 'faster_carry': faster_carry}]
         if pipeline and paired_left:
             # Use the same height-dependent targets as the left motion node.
             carry = next(p for p in params if isinstance(p,dict) and 'carry_target' in p)
@@ -193,7 +221,13 @@ def setup(context):
             parameters=params+[{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
                                 'queue_motion_action':paired_action if paired_right else '',
                                 'pipeline_carry':pipeline and paired_right,
+                                'direct_cube':direct_cube,
+                                'direct_cylinder':direct_cylinder,
+                                'direct_prism':direct_prism,
+                                'paired_direct':paired_direct and paired_right,
                                 'early_table':early and paired_right,
+                                'faster_shelf_transit':faster_transit,
+                                'reduce_shelf_timing_points':reduce_timing,
                                 'reuse_checked_shelf_route':reuse_shelf_route}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
             parameters=params+[{'right_stage':'pick'}]))
@@ -280,6 +314,8 @@ def setup(context):
             return fail('Could not verify held left prism before table clearance')
         task = tasks[index]
         _,params,*_ = generate(int(task['source'][3]),int(task['source'][5]),3,int(clearance_target[5]),fixture)
+        params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
+                            'speed_stage1': speed_stage1, 'faster_carry': faster_carry}]
         right = Node(package='fr3_object_pick_test',executable='prism_right_pick',name='queue_right_clearance',output='screen',
             parameters=params+[{'right_stage':'shelf_place',
                                'external_left_parking':True,'waiting_left_object':task['object_id']}])
@@ -406,6 +442,16 @@ def generate_launch_description():
         DeclareLaunchArgument('early_table',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('shutdown_on_success',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('reuse_checked_shelf_route',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('faster_shelf_transit',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('reduce_shelf_timing_points',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('faster_free_motion',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('speed_stage1',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('faster_carry',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('direct_cube',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('direct_cylinder',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('direct_prism',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('paired_direct',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('verify',default_value='full',choices=['full','fast']),
         DeclareLaunchArgument('reduce_table_timing_points',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('coordinated_parking',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('staged_left',default_value='false',choices=['true','false']),

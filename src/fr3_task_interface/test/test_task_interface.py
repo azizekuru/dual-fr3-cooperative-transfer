@@ -180,9 +180,70 @@ class StoreAndMenuTest(unittest.TestCase):
         self.assertEqual(self.store.read().data, original)
 
     def test_simulation_updates_only_verified_selected_task(self):
+        self._run_selected_task(False, False)
+
+    def test_faster_free_motion_propagates_to_simulation(self):
+        self._run_selected_task(True, True)
+
+    def test_missing_free_motion_flag_preserves_inventory(self):
+        self._run_selected_task(True, False)
+
+    def test_fast_verification_propagates_to_simulation(self):
+        self._run_selected_task(False, False, verify='fast', report_mode='fast')
+
+    def test_inconsistent_verification_preserves_inventory(self):
+        self._run_selected_task(False, False, verify='full', report_mode='fast')
+
+    def test_unconfirmed_fast_verification_preserves_inventory(self):
+        self._run_selected_task(False, False, verify='fast')
+
+    def test_stage1_without_prior_speed_flags(self):
+        self._run_selected_task(False, False, stage1=True, reported_stage1=True)
+
+    def test_unconfirmed_stage1_preserves_inventory(self):
+        self._run_selected_task(False, False, stage1=True)
+
+    def test_faster_carry_with_stage1(self):
+        self._run_selected_task(False, False, stage1=True, reported_stage1=True,
+                                carry=True, reported_carry=True)
+
+    def test_unconfirmed_carry_limits_preserve_inventory(self):
+        self._run_selected_task(False, False, carry=True)
+
+    def test_paired_direct_requires_pipeline_and_selected_shape(self):
+        self.store.update(lambda inv: inv.prepare('s1r1c1', 's2r4c2'))
+        original = self.path.read_bytes()
+        for kwargs in (dict(direct_cube=True), dict(pipeline=True, overlap=True)):
+            with self.assertRaisesRegex(InventoryError, 'pipeline ve nesne'):
+                run_prepared(self.store, paired_direct=True, **kwargs)
+        self.assertEqual(original, self.path.read_bytes())
+
+    def test_direct_prism_report_matches_request(self):
+        self._run_selected_task(False, False, prism=True, reported_prism=True)
+
+    def test_missing_direct_prism_option_preserves_inventory(self):
+        self._run_selected_task(False, False, prism=True)
+
+    def test_direct_cylinder_option_passed_to_mixed_queue(self):
+        self._run_selected_task(False, False, cylinder=True, reported_cylinder=True)
+
+    def test_missing_direct_cylinder_option_preserves_inventory(self):
+        self._run_selected_task(False, False, cylinder=True)
+
+    def test_direct_cube_option_passed_to_mixed_queue(self):
+        self._run_selected_task(False, False, direct=True, reported_direct=True)
+
+    def test_missing_direct_cube_option_preserves_inventory(self):
+        self._run_selected_task(False, False, direct=True)
+
+    def _run_selected_task(self, fast, reported, verify='full', report_mode=None,
+                           stage1=False, reported_stage1=False, carry=False, reported_carry=False,
+                           direct=False, reported_direct=False, cylinder=False, reported_cylinder=False,
+                           prism=False, reported_prism=False):
         store = StateStore(self.path, initial_profile='mixed')
         other = store.update(lambda inv: inv.prepare('s1r1c2', 's2r3c2'))
-        selected = store.update(lambda inv: inv.prepare('s1r3c2', 's2r3c1'))
+        source = 's1r3c1' if prism else 's1r3c2'
+        selected = store.update(lambda inv: inv.prepare(source, 's2r3c1'))
 
         def launch(args, **kwargs):
             settings = dict(value.split(':=', 1) for value in args if ':=' in value)
@@ -190,6 +251,13 @@ class StoreAndMenuTest(unittest.TestCase):
             self.assertEqual(settings['shutdown_on_success'], 'true')
             self.assertEqual(settings['reuse_checked_shelf_route'], 'true')
             self.assertEqual(settings['reduce_table_timing_points'], 'true')
+            self.assertEqual(settings.get('faster_free_motion'), 'true' if fast else None)
+            self.assertEqual(settings['verify'], verify)
+            self.assertEqual(settings.get('speed_stage1'), 'true' if stage1 else None)
+            self.assertEqual(settings.get('faster_carry'), 'true' if carry else None)
+            self.assertEqual(settings.get('direct_cube'), 'true' if direct else None)
+            self.assertEqual(settings.get('direct_cylinder'), 'true' if cylinder else None)
+            self.assertEqual(settings.get('direct_prism'), 'true' if prism else None)
             path = Path(settings['state'])
             current = Inventory(json.loads(path.read_bytes()))
             self.assertEqual(len(current.data['objects']), 8)
@@ -198,19 +266,39 @@ class StoreAndMenuTest(unittest.TestCase):
                             target_object_id=selected['object_id'])
             report = Path(settings['report'])
             write_json(report, {'status': 'succeeded', 'completed': 1, 'session_id': 'gazebo-test',
+                                **({'faster_free_motion': True} if reported else {}),
+                                **({'verify': report_mode} if report_mode else {}),
+                                **({'speed_stage1': True} if reported_stage1 else {}),
+                                **({'faster_carry': True} if reported_carry else {}),
+                                **({'direct_cube': True} if reported_direct else {}),
+                                **({'direct_cylinder': True} if reported_cylinder else {}),
+                                **({'direct_prism': True} if reported_prism else {}),
                                 'reuse_checked_shelf_route': True,
                                 'reduce_table_timing_points': True,
                                 'input_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
                                 'tasks': [{key: selected[key] for key in ('id', 'object_id', 'source', 'target')}
-                                          | {'object_profile': 'cylinder40'}]})
+                                          | {'object_profile': 'prism60' if prism else 'cylinder40'}]})
             write_json(report.with_suffix('.state.json'), current.data)
             return 0
 
         with patch('fr3_task_interface.simulation.launch_simulation', side_effect=launch):
+            if (fast != reported or (report_mode or 'full') != verify
+                    or stage1 != reported_stage1 or carry != reported_carry or direct != reported_direct
+                    or cylinder != reported_cylinder or prism != reported_prism):
+                original = self.path.read_bytes()
+                with self.assertRaisesRegex(InventoryError, 'Başarı doğrulanamadı'):
+                    run_prepared(store, selected['id'], headless=True, reuse_shelf_route=True,
+                                 reduce_table_timing_points=True, faster_free_motion=fast, verify=verify,
+                                 speed_stage1=stage1, faster_carry=carry, direct_cube=direct, direct_cylinder=cylinder,
+                                 direct_prism=prism)
+                self.assertEqual(original, self.path.read_bytes())
+                return
             run_prepared(store, selected['id'], headless=True, reuse_shelf_route=True,
-                         reduce_table_timing_points=True)
+                         reduce_table_timing_points=True, faster_free_motion=fast, verify=verify,
+                         speed_stage1=stage1, faster_carry=carry, direct_cube=direct, direct_cylinder=cylinder,
+                         direct_prism=prism)
         result = store.read().data
-        self.assertEqual(result['cells']['s1r3c2']['state'], 'empty')
+        self.assertEqual(result['cells'][source]['state'], 'empty')
         self.assertEqual(result['cells']['s2r3c1']['object_id'], selected['object_id'])
         self.assertEqual(result['tasks'][0], other)
 

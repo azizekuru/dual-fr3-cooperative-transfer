@@ -2,10 +2,77 @@
 // Does not change the shared transfer implementation or relax its constraints.
 #pragma once
 #include <functional>
+#include <cstdlib>
+#include <string_view>
 #include "fr3_cooperative_control/arm_motion.hpp"
 
 namespace prism_test {
 using Validate = std::function<void(const moveit::core::RobotState &)>;
+
+// Gazebo diagnostic: exercise recovery on the two synchronized, empty approaches.
+inline bool exerciseEntryRecovery() {
+  const auto value=std::getenv("FR3_TEST_ENTRY_RECOVERY");
+  return value && std::string_view(value)=="1";
+}
+
+inline bool recoverEntryTiming(fr3_cooperative_control::ArmMotion & motion,
+  const robot_trajectory::RobotTrajectory & raw, robot_trajectory::RobotTrajectory & result,
+  double scale,const Validate & validate,const rclcpp::Logger & logger)
+{
+  using fr3_cooperative_control::require;
+  if(raw.getWayPointCount()<9) return false;
+  const auto & tcp=motion.tcp();
+  const auto start=raw.getFirstWayPoint().getGlobalLinkTransform(tcp);
+  const auto end=raw.getLastWayPoint().getGlobalLinkTransform(tcp);
+  const Eigen::Vector3d delta=end.translation()-start.translation();
+  const Eigen::Quaterniond q(start.rotation()),goal(end.rotation());
+  if(delta.squaredNorm()<1e-12 || q.angularDistance(goal)>.0015) return false;
+  const auto & names=raw.getGroup()->getVariableNames();
+  const auto last=raw.getWayPointCount()-1;
+  for(size_t stride:{8u,4u,2u}) {
+    robot_trajectory::RobotTrajectory trial(raw.getRobotModel(),raw.getGroup());
+    for(size_t i=0;i<last;i+=stride) trial.addSuffixWayPoint(raw.getWayPoint(i),0.);
+    trial.addSuffixWayPoint(raw.getLastWayPoint(),0.);
+    if(!motion.timeWithRetry(trial,scale,true)) continue;
+    try {
+      require(trial.getWayPointCount()>=2 && std::isfinite(trial.getDuration()) &&
+              trial.getDuration()>0.,"Invalid entry duration");
+      auto sample=trial.getFirstWayPoint();
+      double previous=0.;
+      for(size_t i=0;i<trial.getWayPointCount();++i) {
+        const auto & b=trial.getWayPoint(i);
+        const auto & a=i ? trial.getWayPoint(i-1) : b;
+        double change=0.;
+        for(const auto & name:names) {
+          const double d=std::abs(b.getVariablePosition(name)-a.getVariablePosition(name));
+          require(d<.02,"Entry joint jump");
+          change=std::max(change,d);
+        }
+        const int steps=std::max(1,int(std::ceil(change/.001)));
+        for(int j=1;j<=steps;++j) {
+          a.interpolate(b,double(j)/steps,sample);sample.update();
+          const auto & tf=sample.getGlobalLinkTransform(tcp);
+          const double ratio=std::clamp((tf.translation()-start.translation()).dot(delta)/delta.squaredNorm(),0.,1.);
+          require(ratio>=previous-1e-5 &&
+                  (tf.translation()-start.translation()-ratio*delta).norm()<.00005 &&
+                  Eigen::Quaterniond(tf.rotation()).angularDistance(q.slerp(ratio,goal))<.0015,
+                  "Entry left checked corridor");
+          previous=ratio;
+          validate(sample);
+        }
+      }
+      require((trial.getFirstWayPoint().getGlobalLinkTransform(tcp).translation()-start.translation()).norm()<.00005 &&
+              (trial.getLastWayPoint().getGlobalLinkTransform(tcp).translation()-end.translation()).norm()<.00005,
+              "Entry endpoint changed");
+      result=std::move(trial);
+      RCLCPP_INFO(logger,"ENTRY TIMING RECOVERED: stride=%zu duration=%.3f sim s",stride,result.getDuration());
+      return true;
+    } catch(const std::runtime_error & e) {
+      RCLCPP_WARN(logger,"ENTRY TIMING REJECTED: %s",e.what());
+    }
+  }
+  return false;
+}
 
 inline robot_trajectory::RobotTrajectory checkedTiming(
   const robot_trajectory::RobotTrajectory & raw, const std::string & tcp_name,

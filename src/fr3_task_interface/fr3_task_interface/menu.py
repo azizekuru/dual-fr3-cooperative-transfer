@@ -160,6 +160,26 @@ def main(argv=None):
                         help='--overlap ile sağ kol rafa giderken sol kolu masa önüne taşı (prizma, silindir, küp)')
     parser.add_argument('--early-table', action='store_true',
                         help='sağ kol rafa indirirken doğrulanmış boş masaya yaklaş')
+    parser.add_argument('--faster-shelf-transit', action='store_true',
+                        help='--run-all ile sağ kolun raf önüne taşıma hızını deneysel olarak artır')
+    parser.add_argument('--verify', choices=('full', 'fast'), default='full',
+                        help='--run-all için gözlem süresi (varsayılan full)')
+    parser.add_argument('--paired-direct', action='store_true',
+                        help='Seçili doğrudan raf rotasını eşzamanlı taşımada da dene')
+    parser.add_argument('--direct-prism', action='store_true',
+                        help='--run-all ile dikdörtgen prizma için doğrudan raf yaklaşımını dene')
+    parser.add_argument('--direct-cylinder', action='store_true',
+                        help='--run-all ile bağımsız silindir taşımasında doğrudan raf yaklaşımını dene')
+    parser.add_argument('--direct-cube', action='store_true',
+                        help='--run-all ile bağımsız küp taşımasında doğrudan raf yaklaşımını dene')
+    parser.add_argument('--faster-carry', action='store_true',
+                        help='--run-all ile taşıma sınırlarını 0,15 m/s ve 0,40 rad/s yap')
+    parser.add_argument('--speed-stage1', action='store_true',
+                        help='--run-all ile boş kol hız/ivme ölçeği %%45/%%30, raf taşıma ölçeği %%6')
+    parser.add_argument('--faster-free-motion', action='store_true',
+                        help='--run-all ile boş kol yaklaşma ve park hareketlerini hızlandır')
+    parser.add_argument('--reduce-shelf-timing-points', action='store_true',
+                        help='--run-all ile sağ kolun düz raf yolunda zamanlama hesabını azalt')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--status', action='store_true')
     action.add_argument('--prepare', nargs=2, metavar=('KAYNAK', 'HEDEF'))
@@ -170,6 +190,26 @@ def main(argv=None):
     action.add_argument('--run-all', action='store_true', help='tüm hazır görevleri tek Gazebo oturumunda çalıştır')
     action.add_argument('--live', action='store_true', help='Gazebo açıkken yeni görev seç')
     args = parser.parse_args(argv)
+    if args.faster_shelf_transit and not args.run_all:
+        parser.error('--faster-shelf-transit için --run-all gerekiyor.')
+    if args.verify == 'fast' and not args.run_all:
+        parser.error('--verify fast için --run-all gerekiyor.')
+    if args.paired_direct and not (args.pipeline and (args.direct_cube or args.direct_cylinder or args.direct_prism)):
+        parser.error('--paired-direct için --pipeline ve en az bir doğrudan rota seçeneği gerekiyor.')
+    if args.direct_prism and not args.run_all:
+        parser.error('--direct-prism için --run-all gerekiyor.')
+    if args.direct_cube and not args.run_all:
+        parser.error('--direct-cube için --run-all gerekiyor.')
+    if args.direct_cylinder and not args.run_all:
+        parser.error('--direct-cylinder için --run-all gerekiyor.')
+    if args.faster_carry and not args.run_all:
+        parser.error('--faster-carry için --run-all gerekiyor.')
+    if args.speed_stage1 and not args.run_all:
+        parser.error('--speed-stage1 için --run-all gerekiyor.')
+    if args.faster_free_motion and not args.run_all:
+        parser.error('--faster-free-motion için --run-all gerekiyor.')
+    if args.reduce_shelf_timing_points and not args.run_all:
+        parser.error('--reduce-shelf-timing-points için --run-all gerekiyor.')
     if args.early_table and not args.pipeline:
         parser.error('--early-table için --pipeline gerekiyor.')
     if args.pipeline and not args.overlap:
@@ -198,7 +238,13 @@ def main(argv=None):
         elif args.run or args.run_all:
             run_prepared(store, args.run, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route,
                          reduce_table_timing_points=args.reduce_table_timing_points, overlap=args.overlap,
-                         pipeline=args.pipeline, early_table=args.early_table)
+                         pipeline=args.pipeline, early_table=args.early_table,
+                         faster_shelf_transit=args.faster_shelf_transit,
+                         reduce_shelf_timing_points=args.reduce_shelf_timing_points,
+                         faster_free_motion=args.faster_free_motion, verify=args.verify,
+                         speed_stage1=args.speed_stage1, faster_carry=args.faster_carry,
+                         direct_cube=args.direct_cube, direct_cylinder=args.direct_cylinder,
+                         paired_direct=args.paired_direct, direct_prism=args.direct_prism)
         else:
             store.read()
             interactive(store, headless=args.headless, reuse_shelf_route=args.reuse_shelf_route,

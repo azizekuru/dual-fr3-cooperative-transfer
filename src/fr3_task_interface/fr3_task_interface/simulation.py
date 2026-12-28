@@ -84,7 +84,15 @@ def launch_simulation(command):
 
 
 def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False,
-                 reduce_table_timing_points=False, overlap=False, pipeline=False, early_table=False):
+                 reduce_table_timing_points=False, overlap=False, pipeline=False, early_table=False,
+                 faster_shelf_transit=False,
+                 reduce_shelf_timing_points=False, faster_free_motion=False, verify='full',
+                 speed_stage1=False, faster_carry=False, direct_cube=False, direct_cylinder=False,
+                 paired_direct=False, direct_prism=False):
+    if paired_direct and not (pipeline and (direct_cube or direct_cylinder or direct_prism)):
+        raise InventoryError('Eşzamanlı doğrudan rota için pipeline ve nesne seçimi gerekiyor.')
+    if verify not in ('full', 'fast'):
+        raise InventoryError('Gözlem modu full veya fast olmalı.')
     original = store.read()
     if original.data['needs_reconciliation'] or any(
             item['status'] == 'running' for item in original.data['tasks']):
@@ -130,6 +138,16 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
         *(['early_table:=true'] if early_table else []),
         'shutdown_on_success:=true', f'headless:={str(headless).lower()}',
         f'reuse_checked_shelf_route:={str(reuse_shelf_route).lower()}',
+        *(['faster_shelf_transit:=true'] if faster_shelf_transit else []),
+        *(['reduce_shelf_timing_points:=true'] if reduce_shelf_timing_points else []),
+        *(['faster_free_motion:=true'] if faster_free_motion else []),
+        *(['speed_stage1:=true'] if speed_stage1 else []),
+        *(['faster_carry:=true'] if faster_carry else []),
+        *(['direct_cube:=true'] if direct_cube else []),
+        *(['direct_cylinder:=true'] if direct_cylinder else []),
+        *(['direct_prism:=true'] if direct_prism else []),
+        *(['paired_direct:=true'] if paired_direct else []),
+        f'verify:={verify}',
         f'reduce_table_timing_points:={str(reduce_table_timing_points).lower()}',
     ])
     if not report.exists():
@@ -143,6 +161,16 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
                 status.get('early_table', False) is not early_table or
                 status['input_sha256'] != digest or status['tasks'] != expected_tasks or
                 status.get('reuse_checked_shelf_route', False) != reuse_shelf_route or
+                status.get('faster_shelf_transit', False) is not faster_shelf_transit or
+                status.get('reduce_shelf_timing_points', False) is not reduce_shelf_timing_points or
+                status.get('faster_free_motion', False) is not faster_free_motion or
+                status.get('speed_stage1', False) is not speed_stage1 or
+                status.get('faster_carry', False) is not faster_carry or
+                status.get('direct_cube', False) is not direct_cube or
+                status.get('direct_cylinder', False) is not direct_cylinder or
+                status.get('direct_prism', False) is not direct_prism or
+                status.get('paired_direct', False) is not paired_direct or
+                status.get('verify', 'full') != verify or
                 status.get('reduce_table_timing_points', False) != reduce_table_timing_points):
             raise ValueError(status.get('failure') or 'Başarı doğrulanamadı')
         verified = Inventory(original.data)
@@ -166,4 +194,10 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
     elapsed = status.get('elapsed_s')
     if isinstance(elapsed, (int, float)) and 0 <= elapsed < float('inf'):
         minutes, seconds = divmod(round(elapsed, 1), 60)
-        print(f'{len(tasks)} aktarım tamamlandı. Toplam süre {int(minutes)} dakika {seconds:.1f} saniye.')
+        clock = status.get('clock_elapsed_s')
+        if isinstance(clock, (int, float)) and abs(clock-elapsed) > max(2, elapsed*.01):
+            print(f'{len(tasks)} aktarım tamamlandı. Saatler tutarsız. '
+                  f'Geçen süre sayacı {elapsed:.1f} sn, sistem saati {clock:.1f} sn. '
+                  'Bu koşuyu hız karşılaştırmasında kullanma.')
+        else:
+            print(f'{len(tasks)} aktarım tamamlandı. Toplam süre {int(minutes)} dakika {seconds:.1f} saniye.')

@@ -25,7 +25,7 @@
         shelfTilt(p)<.00873 && (fc::point(p)-seat_goal_).head<2>().norm()<.003,
         "Selected shelf support not continuously verified by both sensors");
       if(released_) releasedSample();
-      std::this_thread::sleep_for(100ms);
+      std::this_thread::sleep_for(windows_.poll);
     }
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SUPPORT VERIFIED: %.1f sim s gap=%.4f mm",seconds,(bottom(box_.fresh())-shelf_surface_)*1000);
   }
@@ -96,17 +96,17 @@
       goal=right_.group().getCurrentPose().pose;goal.position.z-=std::min(.0005,std::max(.00005,gap+.0001));
       auto leg=path(right_,scene(right_),goal,.01,true);execute(right_,leg,true);right_.waitAt(&goal,.00015,.0015);
     }
-    require(seated,"Shelf support not established; gripper remains closed");shelfSupportWindow(1);
+    require(seated,"Shelf support not established; gripper remains closed");shelfSupportWindow(windows_.support);
     release_ref_=box_.fresh();released_=true;
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF OPEN: selected board verified, two-step opening");
-    hand_.command(false,width_,width_/2+.001);shelfSupportWindow(1);hand_.command(false,width_);
+    hand_.command(false,width_,width_/2+.001);shelfSupportWindow(windows_.support);hand_.command(false,width_);
     shelf_contacts_->setCarrying(false);seating_=false;
     right_.detachBox();const auto p=box_.stable();
-    require(right_.scene().applyCollisionObject(object(p)),"Could not restore released shelf prism");shelfSupportWindow(1);
+    require(right_.scene().applyCollisionObject(object(p)),"Could not restore released shelf prism");shelfSupportWindow(windows_.support);
     goal=right_.group().getCurrentPose().pose;const Eigen::Vector3d out=-.12*(fc::rotation(goal)*Eigen::Vector3d::UnitZ());
     goal.position.x+=out.x();goal.position.y+=out.y();goal.position.z+=out.z();
     auto retreat=path(right_,scene(right_),goal,.03);execute(right_,retreat,false,early_table_);right_.waitAt(&goal,.001,.003);
     right_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});right_.checkStartState("PRISM SHELF RELEASED");
-    shelfSupportWindow(3);const auto final=box_.fresh();
+    shelfSupportWindow(windows_.hold);const auto final=box_.fresh();
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF PLACE PASSED: r%dc%d xy_error=%.3f mm release_slip=%.3f mm tilt=%.3f deg bottom_gap=%.4f mm final=(%.5f,%.5f,%.5f); gripper open and withdrawn; inventory unchanged",target_row_,target_col_,(fc::point(final)-seat_goal_).head<2>().norm()*1000,release_slip_*1000,shelfTilt(final)*180/M_PI,(bottom(final)-shelf_surface_)*1000,final.position.x,final.position.y,final.position.z);
   }

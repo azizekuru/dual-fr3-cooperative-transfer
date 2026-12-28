@@ -1,0 +1,361 @@
+"""Profile coordinated transfers in a private state directory."""
+import argparse
+import csv
+import json
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from fr3_task_interface.inventory import Inventory
+
+
+def pair_routes(cylinder_last=False, prism_first=False, trio=False):
+    if trio:
+        return pair_routes(prism_first=True) + (('cube', 's1r1c1', 's2r3c2'),)
+    if prism_first:
+        return (('prism', 's1r3c1', 's2r4c2'), ('cylinder', 's1r3c2', 's2r4c1'))
+    routes = (('cylinder', 's1r3c2', 's2r4c1'), ('cube', 's1r1c1', 's2r4c2'))
+    return routes[::-1] if cylinder_last else routes
+
+
+def transitions_verified(transitions, task_count):
+    if len(transitions) != task_count - 1:
+        return False
+    for i, transition in enumerate(transitions):
+        if (transition['left'], transition['right']) != (i+2, i+1):
+            return False
+        if transition['segments'] != list(range(8*i, 8*i+8)):
+            return False
+    return True
+
+
+def summarize(folder):
+    """Keep overlapping stage timers separate from the motion time partition."""
+    stats = json.loads((folder/'profile.json').read_text())
+    shapes = {f'queue_right_{i}': route[0] for i, route in
+              enumerate(pair_routes(stats.get('cylinder_last', False), stats.get('prism_first', False),
+                                    stats.get('trio', False)))}
+    with (folder/'events.csv').open(newline='') as stream:
+        events = list(csv.DictReader(stream))
+    starts = {}
+    counts = {}
+    totals = {}
+    scene_times = []
+    paired_durations = {}
+    def add(name, seconds):
+        counts[name] = counts.get(name,0) + 1
+        totals[name] = totals.get(name,0.) + seconds
+
+    for row in events:
+        line, stamp = row['event'], float(row['monotonic_s'])
+        if 'QUEUE SCENE VERIFIED:' in line and row.get('sim_s'):
+            scene_times.append(float(row['sim_s']))
+        actor = re.search(r'\[(queue_(?:right|left)_\d+)\]',line)
+        if actor:
+            key = actor[1]
+            for name, begin, end in (
+                    ('table_permit','LEFT SOURCE READY:', 'LEFT TABLE PERMIT ACCEPTED:'),
+                    ('release_permit','LEFT RELEASE READY:', 'LEFT RELEASE PERMIT ACCEPTED:'),
+                    ('right_start_to_route','PRISM OBJECT BINDING:', 'SHELF SEARCH QUALIFIED:'),
+                    ('left_start_to_preflight','PRISM OBJECT BINDING:', 'PRISM PREFLIGHT PASSED:')):
+                if key.startswith('queue_right_') != (name == 'right_start_to_route'):
+                    continue
+                if begin in line:
+                    starts[key,name] = stamp
+                if end in line and (key,name) in starts:
+                    add(name,stamp-starts.pop((key,name)))
+        timing = re.search(r'RIGHT SHELF LEG TIMING: planning_wall=([\d.]+) s execution_wall=([\d.]+) s trajectory_sim=([\d.]+)',line)
+        if timing:
+            for name, value in zip(('right_leg_plan','right_leg_execution','right_leg_sim'),timing.groups()):
+                add(name,float(value))
+            if actor and actor[1] in shapes:
+                add(shapes[actor[1]] + '_leg_sim', float(timing[3]))
+        paired = re.search(r'PAIRED START: segment=(\d+) duration=([\d.]+) sim s', line)
+        if paired:
+            paired_durations[paired[1]] = float(paired[2])
+        if 'PAIRED PASSED:' in line:
+            add('paired_segments',0)
+    # Also support older runs where these markers were not copied to events.csv.
+    log = folder / 'run.log'
+    transitions = []
+    if log.is_file():
+        with log.open(errors='replace') as lines:
+            for line in lines:
+                pickup = re.search(r'PAIRED PICKUP: left task (\d+), right task (\d+)', line)
+                if pickup:
+                    transitions.append(dict(left=int(pickup[1]), right=int(pickup[2]), segments=[]))
+                passed = re.search(r'PAIRED PASSED: segment=(\d+) overlap_samples=(\d+)', line)
+                if passed and transitions and int(passed[2]) > 0:
+                    transitions[-1]['segments'].append(int(passed[1]))
+                actor = re.search(r'\[(queue_right_\d+)\]', line)
+                if actor and actor[1] in shapes:
+                    shape = shapes[actor[1]]
+                    for marker in ('QUALIFIED', 'EXECUTED', 'FALLBACK'):
+                        if f'DIRECT {shape.upper()} IK ' + marker in line:
+                            key = f'direct_{shape}_' + marker.lower()
+                            counts[key] = counts.get(key, 0) + 1
+                if 'ENTRY TIMING TEST:' in line:
+                    counts['forced_entry_tests'] = counts.get('forced_entry_tests', 0) + 1
+                if 'ENTRY TIMING RECOVERED:' in line or 'PRISM TIMING FALLBACK:' in line:
+                    arm = re.search(r'\[queue_(left|right)_\d+\]', line)
+                    if arm:
+                        key = arm[1] + ('_entry_recovered' if 'ENTRY TIMING RECOVERED:' in line
+                                        else '_timing_fallback')
+                        counts[key] = counts.get(key, 0) + 1
+                recheck = re.search(r'RIGHT SHELF ROUTE RECHECK: wall=(\d+(?:\.\d+)?) s', line)
+                if recheck:
+                    add('right_route_recheck', float(recheck[1]))
+                for label in ('PASSED', 'FALLBACK'):
+                    if f'RIGHT SHELF REDUCED TIMING {label}:' in line:
+                        key = 'right_reduced_' + label.lower()
+                        counts[key] = counts.get(key, 0) + 1
+    delta = stats['process_s']-stats['wall_s']
+    stats['transitions'] = transitions
+    stats['transitions_verified'] = transitions_verified(transitions, len(shapes))
+    for step in transitions:
+        print(f"Sol görev {step['left']} + sağ görev {step['right']} — "
+              f"{len(step['segments'])}/8 ortak hareket")
+    if stats.get('trio') and not stats['transitions_verified']:
+        print('İki görev geçişinin tüm ortak hareketleri doğrulanamadı.')
+    measured = stats['measured_s']
+    consistent = abs(delta)<=max(2,stats['process_s']*.01)
+    stats.update(clock_delta_s=delta,clocks_consistent=consistent,paired_durations_sim_s=paired_durations,
+                 event_counts=counts,stage_totals_s=totals)
+    if len(scene_times) == 2 and scene_times[1] > scene_times[0]:
+        stats['scene_sim_s'] = scene_times[1] - scene_times[0]
+        print(f"İki sahne doğrulaması arası {stats['scene_sim_s']:.1f} simülasyon saniyesi")
+    (folder/'summary.json').write_text(json.dumps(stats,indent=2))
+    print(f"Sonuç {stats['result']} | Sayaç {stats['process_s']:.1f} s | Sistem saati {stats['wall_s']:.1f} s")
+    if not consistent:
+        print('Saatler tutarsız. Toplam süreleri hız karşılaştırmasında kullanma.')
+    if measured:
+        print(f"Örneklenen {measured:.1f} s | RTF {stats['rtf']:.3f} | "
+              f"İki kol birlikte {stats['both_s']:.1f} s | Eksik aralık {stats['missing_s']:.1f} s")
+    else:
+        print('Eklem hareketi ölçülemedi.')
+    print(f"Ortak hareket {counts.get('paired_segments',0)} | Sağ kol raf hareketleri "
+          f"{totals.get('right_leg_sim',0):.1f} sim s")
+    if 'right_route_recheck' in totals:
+        print(f"Raf yolu yeniden kontrolü {totals['right_route_recheck']:.1f} s "
+              f"({counts['right_route_recheck']} rota) | Azaltılmış zamanlama "
+              f"{counts.get('right_reduced_passed', 0)} | Tam hesaba dönüş "
+              f"{counts.get('right_reduced_fallback', 0)}")
+    if paired_durations:
+        if counts.get('forced_entry_tests'):
+            print('Tanılama koşusu — giriş zamanlaması hatası kasıtlı tetiklendi.')
+        print(f"Giriş zamanlaması yeniden hesaplandı — sol {counts.get('left_entry_recovered', 0)}, "
+              f"sağ {counts.get('right_entry_recovered', 0)}")
+        longest = max(paired_durations, key=paired_durations.get)
+        print(f"En uzun ortak hareket #{longest} ({paired_durations[longest]:.1f} sim s) | "
+              f"Yedek zamanlama — sol {counts.get('left_timing_fallback', 0)}, "
+              f"sağ {counts.get('right_timing_fallback', 0)}")
+    for index, shape in enumerate(shapes.values()):
+        if not stats.get('direct_' + shape):
+            continue
+        label = {'cube': 'Küp', 'prism': 'Prizma', 'cylinder': 'Silindir'}[shape]
+        leg = shape + '_leg_sim'
+        if counts.get(f'direct_{shape}_executed'):
+            route = 'doğrudan yaklaşım uygulandı'
+        elif counts.get(f'direct_{shape}_fallback'):
+            route = 'standart rotaya dönüldü'
+        elif index < len(shapes)-1 and counts.get(leg) and not stats.get('paired_direct'):
+            route = 'eşzamanlı standart rota'
+        else:
+            route = 'doğrudan yaklaşım doğrulanmadı'
+        print(f"{label} için {route} | {counts.get(leg, 0)} hareket, "
+              f"{totals.get(leg, 0):.2f} sim s")
+    return stats
+
+
+class Samples:
+    """Integrate only fresh consecutive measurements during scene verification."""
+    def __init__(self):
+        self.clock = None
+        self.previous = None
+        self.active = False
+        self.bins = [0.] * 4
+        self.sim_s = self.observed_s = self.gaps_s = 0.
+
+    def joints(self, now, q):
+        if not self.active or self.clock is None:
+            return
+        if self.previous is not None:
+            stamp, old_sim, old = self.previous
+            dt = now - stamp
+            if dt < .05:
+                return
+            delta = self.clock - old_sim
+            if dt > .5 or delta < 0:
+                self.gaps_s += dt
+            else:
+                self.sim_s += delta
+                self.observed_s += dt
+                mask = sum(1 << arm for arm in range(2)
+                           if any(abs(a-b) > 1e-5 for a,b in zip(q[arm],old[arm])))
+                self.bins[mask] += dt
+        self.previous = now, self.clock, q
+
+    def summary(self):
+        return dict(zip(('idle_s','left_only_s','right_only_s','both_s'),self.bins),
+                    measured_s=self.observed_s, missing_s=self.gaps_s, sim_s=self.sim_s,
+                    rtf=self.sim_s/self.observed_s if self.observed_s else None)
+
+
+def main():
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.signals import SignalHandlerOptions
+    from rosgraph_msgs.msg import Clock
+    from sensor_msgs.msg import JointState
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--gui',action='store_true')
+    parser.add_argument('--faster-shelf-transit',action='store_true')
+    parser.add_argument('--reduce-shelf-timing-points',action='store_true')
+    parser.add_argument('--faster-free-motion',action='store_true')
+    parser.add_argument('--speed-stage1',action='store_true')
+    parser.add_argument('--faster-carry',action='store_true')
+    parser.add_argument('--direct-cube',action='store_true')
+    parser.add_argument('--direct-cylinder',action='store_true')
+    parser.add_argument('--direct-prism',action='store_true')
+    parser.add_argument('--paired-direct',action='store_true')
+    order = parser.add_mutually_exclusive_group()
+    order.add_argument('--cylinder-last',action='store_true',help='önce küp, sonra silindir taşı')
+    order.add_argument('--prism-first',action='store_true',help='önce prizma, sonra silindir taşı')
+    order.add_argument('--trio',action='store_true',help='prizma, silindir ve küpü aynı oturumda taşı')
+    parser.add_argument('--verify',choices=('full','fast'),default='full')
+    parser.add_argument('--summarize',type=Path,help='önceki bir ölçümü tekrar özetle')
+    args = parser.parse_args()
+    if args.summarize:
+        summarize(args.summarize)
+        return
+    routes = pair_routes(args.cylinder_last, args.prism_first, args.trio)
+    if args.direct_prism and not (args.prism_first or args.trio):
+        parser.error('--direct-prism için --prism-first veya --trio gerekiyor.')
+    if args.paired_direct and not any(getattr(args, 'direct_' + r[0]) for r in routes[:-1]):
+        parser.error('Eşzamanlı taşınacak nesnelerden birinin doğrudan rota seçeneğini açın.')
+    Path('log').mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir='log',prefix='pair_profile_')).resolve()
+    print(folder,flush=True)
+    inv = Inventory(Inventory.initial_state('mixed'))
+    for _, source, target in routes:
+        inv.prepare(source, target)
+    state = folder/'state.json'
+    state.write_text(json.dumps(inv.data))
+    command = ['ros2','run','fr3_task_interface','task_menu','--state',str(state),
+               '--run-all','--overlap','--pipeline','--early-table',
+               '--reuse-shelf-route','--reduce-table-timing-points']
+    command.extend(['--verify', args.verify])
+    if not args.gui:
+        command.append('--headless')
+    if args.faster_shelf_transit:
+        command.append('--faster-shelf-transit')
+    if args.reduce_shelf_timing_points:
+        command.append('--reduce-shelf-timing-points')
+    if args.faster_free_motion:
+        command.append('--faster-free-motion')
+    if args.speed_stage1:
+        command.append('--speed-stage1')
+    if args.faster_carry:
+        command.append('--faster-carry')
+    if args.direct_cube:
+        command.append('--direct-cube')
+    if args.direct_cylinder:
+        command.append('--direct-cylinder')
+    if args.direct_prism:
+        command.append('--direct-prism')
+    if args.paired_direct:
+        command.append('--paired-direct')
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = rclpy.create_node('pair_profile')
+    samples = Samples()
+    names = [[f'{arm}_fr3v2_joint{i}' for i in range(1,8)] for arm in ('left','right')]
+
+    def clock(msg):
+        samples.clock = msg.clock.sec + msg.clock.nanosec*1e-9
+
+    def joints(msg):
+        if samples.active:
+            values = dict(zip(msg.name,msg.position))
+            if all(k in values for arm in names for k in arm):
+                samples.joints(time.monotonic(), [[values[k] for k in arm] for arm in names])
+
+    node.create_subscription(Clock,'/clock',clock,qos_profile_sensor_data)
+    node.create_subscription(JointState,'/joint_states',joints,qos_profile_sensor_data)
+    stop = threading.Event()
+
+    def listen():
+        while not stop.is_set():
+            rclpy.spin_once(node,timeout_sec=.1)
+
+    thread = threading.Thread(target=listen)
+    thread.start()
+    markers = re.compile(r'QUEUE SCENE VERIFIED|OBJECT BINDING|PREFLIGHT PASSED|SHELF SEARCH QUALIFIED|'
+                         r'PAIRED (START|PASSED)|HOLD PASSED|PLACE PASSED|PERMIT ACCEPTED|'
+                         r'RELEASE READY|SOURCE READY|LEG TIMING|CARRY PLAN TIMING|PARK PASSED|FAILED|'
+                         r'\[arm_[12]_controller\]: (Accepted new action goal|Goal reached)')
+    start, epoch = time.monotonic(), time.time()
+    verified = 0
+    try:
+        with (folder/'run.log').open('w',buffering=1) as log, (folder/'events.csv').open('w',newline='') as events, \
+                subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as process:
+            writer = csv.writer(events)
+            writer.writerow(['monotonic_s','wall_s','sim_s','event'])
+            for line in process.stdout:
+                log.write(line)
+                if 'QUEUE SCENE VERIFIED:' in line:
+                    verified += 1
+                    samples.active = verified == 1
+                if markers.search(line):
+                    writer.writerow([time.monotonic()-start,time.time()-epoch,samples.clock,line.strip()])
+                    events.flush()
+                if any(marker in line for marker in ('PLACE PASSED', 'FAILED', 'DIRECT CYLINDER IK',
+                                                     'DIRECT CUBE IK', 'DIRECT PRISM IK', 'ENTRY TIMING ', 'PRISM TIMING FALLBACK:')):
+                    print(line.strip(),flush=True)
+            code = process.wait()
+    finally:
+        stop.set()
+        thread.join()
+        node.destroy_node()
+        rclpy.shutdown()
+    stats = samples.summary()
+    stats.update(process_s=time.monotonic()-start,wall_s=time.time()-epoch,gui=args.gui,
+                 scene_checks=verified,exit_code=code)
+    reports = list(folder.glob('simulation_runs/*/report.json'))
+    report = json.loads(reports[0].read_text()) if len(reports)==1 else {}
+    stats.update(result=report.get('status'),queue_s=report.get('elapsed_s'),
+                 faster_shelf_transit=report.get('faster_shelf_transit',False),
+                 reduce_shelf_timing_points=report.get('reduce_shelf_timing_points',False),
+                 faster_free_motion=report.get('faster_free_motion',False),
+                 speed_stage1=report.get('speed_stage1',False),
+                 faster_carry=report.get('faster_carry',False),
+                 direct_cube=report.get('direct_cube',False),
+                 direct_cylinder=report.get('direct_cylinder',False),
+                 direct_prism=report.get('direct_prism',False),
+                 prism_first=args.prism_first,
+                 trio=args.trio,
+                 paired_direct=report.get('paired_direct',False),
+                 cylinder_last=args.cylinder_last,
+                 verify=report.get('verify','full'))
+    (folder/'profile.json').write_text(json.dumps(stats,indent=2))
+    summary = summarize(folder)
+    if (code or verified != 2 or stats['result']!='succeeded' or not stats['measured_s']
+            or report.get('completed') != len(routes) or stats['faster_shelf_transit'] != args.faster_shelf_transit
+            or stats['reduce_shelf_timing_points'] != args.reduce_shelf_timing_points
+            or stats['faster_free_motion'] != args.faster_free_motion
+            or stats['speed_stage1'] != args.speed_stage1
+            or stats['faster_carry'] != args.faster_carry
+            or stats['direct_cube'] != args.direct_cube
+            or stats['direct_cylinder'] != args.direct_cylinder
+            or stats['direct_prism'] != args.direct_prism
+            or stats['paired_direct'] != args.paired_direct
+            or stats['verify'] != args.verify
+            or summary['event_counts'].get('paired_segments') != 8 * (len(routes)-1)
+            or (args.trio and not summary['transitions_verified'])):
+        raise SystemExit('Aktarım veya ölçüm tamamlanamadı. run.log dosyasına bak.')
+
+
+if __name__ == '__main__':
+    main()
