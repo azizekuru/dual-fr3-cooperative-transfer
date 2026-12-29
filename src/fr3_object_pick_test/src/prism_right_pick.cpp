@@ -18,6 +18,7 @@
 #include "fr3_cooperative_control/controllers.hpp"
 #include "checked_timing.hpp"
 #include "free_motion.hpp"
+#include "finger_settle.hpp"
 #include "verification_windows.hpp"
 #include "prism_grasp_geometry.hpp"
 #include "left_park_evidence.hpp"
@@ -64,7 +65,12 @@ public:
       require(result.code==rclcpp_action::ResultCode::SUCCEEDED ||
         (close && result.code==rclcpp_action::ResultCode::ABORTED && result.result && result.result->stalled),"Right finger action failed");
     }
-    std::this_thread::sleep_for(500ms);std::lock_guard<std::mutex> lock(mutex_);
+    const bool adaptive=n_->has_parameter("adaptive_fingers") && n_->get_parameter("adaptive_fingers").as_bool();
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto start=Wall::now();
+    const bool early=prism_test::waitForFingers(lock,adaptive,received_,q_,close,width/2,goal.command.position);
+    if(adaptive) RCLCPP_INFO(n_->get_logger(),"FINGER SETTLE: early=%d wait_ms=%.1f",early,
+      std::chrono::duration<double,std::milli>(Wall::now()-start).count());
     for(int i=0;i<2;++i) {
       require(Wall::now()-received_[i]<1s,"Right physical finger state stale");
       require(close ? q_[i]>width/2-.0015 && q_[i]<width/2+.002 : std::abs(q_[i]-goal.command.position)<.001,

@@ -38,6 +38,19 @@ class QueueSceneTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             idle_objects(records,[{'object_id':'missing'}],**flags)
 
+    def test_idle_contacts_only_removes_unused_sensor(self):
+        template = Path(get_package_share_directory('franka_gazebo_bringup'))/'models/target_box/model.sdf'
+        for profile in ('cube40','prism60','cylinder40'):
+            record = {'object_id':'test','spec':definition(profile)}
+            active = object_model(template,record,omit_idle_contacts=True)
+            self.assertEqual(ET.tostring(active),ET.tostring(object_model(template,record)))
+            expected = object_model(template,record,idle=True)
+            link = expected.find('./model/link')
+            link.remove(link.find("sensor[@name='box_contacts']"))
+            result = object_model(template,record,idle=True,omit_idle_contacts=True)
+            self.assertIsNotNone(result.find('.//collision'))
+            self.assertEqual(ET.tostring(result),ET.tostring(expected))
+
     def test_idle_sdf_only_changes_pose_frequency(self):
         template = Path(get_package_share_directory('franka_gazebo_bringup'))/'models/target_box/model.sdf'
         for profile in ('cube40','prism60','cylinder40'):

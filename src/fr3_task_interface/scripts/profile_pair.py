@@ -119,6 +119,31 @@ def compact_routes_verified(profiles, count):
                for arm in ('left', 'right') for i in range(count))
 
 
+def finger_metrics(lines):
+    waits = [m.groups() for line in lines
+             if (m := re.search(r'FINGER SETTLE: early=([01]) wait_ms=([\d.]+)', line))]
+    return dict(commands=len(waits), early=sum(int(flag) for flag, _ in waits),
+                wait_s=sum(float(ms) for _, ms in waits)/1000)
+
+
+def seating_metrics(lines):
+    starts, completed, adaptive = {}, {}, set()
+    for line in lines:
+        hit = re.search(r'\[([\d.]+)\] \[(queue_(?:left|right)_\d+)\]: '
+                        r'(ADAPTIVE SEAT:|PRISM (?:SHELF )?SEAT step=(\d+))', line)
+        if not hit:
+            continue
+        stamp, actor, _, step = hit.groups()
+        if step is None:
+            adaptive.add(actor)
+            continue
+        if step == '0':
+            starts[actor] = float(stamp)
+        if actor in starts and re.search(r'(?:contact|support)=1\b', line):
+            completed.setdefault(actor, dict(steps=int(step), seconds=float(stamp)-starts[actor]))
+    return dict(first_contact=completed, adaptive=sorted(adaptive))
+
+
 def summarize(folder):
     """Keep overlapping stage timers separate from the motion time partition."""
     stats = json.loads((folder/'profile.json').read_text())
@@ -279,6 +304,15 @@ def summarize(folder):
     if stats.get('trio') and not stats['transitions_verified']:
         print('İki görev geçişinin tüm ortak hareketleri doğrulanamadı.')
     measured = stats['measured_s']
+    if 'idle_s' in stats:
+        print(f"İki kolun da hareketsiz ölçüldüğü süre — {stats['idle_s']:.1f} s")
+    if stats.get('adaptive_fingers') and log.exists():
+        with log.open(errors='replace') as lines:
+            fingers = stats['finger_settle'] = finger_metrics(lines)
+        print(f"Parmak beklemesi — erken biten {fingers['early']}/{fingers['commands']}, "
+              f"iki tutucu toplamı {fingers['wait_s']:.1f} s (çakışmalar dahil)")
+    if stats.get('omit_idle_contacts'):
+        print(f"Gazebo temas sensörü kapalı — {len(stats.get('idle_contacts_omitted', []))} görev dışı nesne")
     consistent = abs(delta)<=max(2,stats['process_s']*.01)
     stats['wrist_attempts'] = wrist_attempts
     if wrist_attempts or stats.get('reduce_wrist_timing'):
@@ -316,6 +350,18 @@ def summarize(folder):
     if len(scene_times) == 2 and scene_times[1] > scene_times[0]:
         stats['scene_sim_s'] = scene_times[1] - scene_times[0]
         print(f"İki sahne doğrulaması arası {stats['scene_sim_s']:.1f} simülasyon saniyesi")
+    if log.exists():
+        with log.open(errors='replace') as lines:
+            stats['seating'] = seating_metrics(lines)
+        seats = stats['seating']['first_contact']
+        if seats:
+            print(f"İlk temasa kadar — {len(seats)} yerleştirme, "
+                  f"{sum(x['steps'] for x in seats.values())} adım, "
+                  f"{sum(x['seconds'] for x in seats.values()):.1f} s | "
+                  f"Uyarlamalı ilk adım {len(stats['seating']['adaptive'])}")
+            if stats.get('two_step_seating'):
+                count = sum(x['steps'] == 2 for x in seats.values())
+                print(f"İki adımda ilk temas — {count}/{len(seats)}")
     (folder/'summary.json').write_text(json.dumps(stats,indent=2))
     print(f"Sonuç {stats['result']} | Sayaç {stats['process_s']:.1f} s | Sistem saati {stats['wall_s']:.1f} s")
     if not consistent:
@@ -480,6 +526,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--gui',action='store_true')
     alignment_options(parser)
+    parser.add_argument('--adaptive-fingers', action='store_true',
+                        help='İki parmak hedefte kararlıysa komut sonrası beklemeyi erken bitir')
+    parser.add_argument('--two-step-seating', action='store_true',
+                        help='Uyarlamalı inişi aç ve uygun boşlukta iki adımda teması hedefle')
+    parser.add_argument('--adaptive-seating', action='store_true',
+                        help='İlk temassız iniş adımını ölçülen boşluğa göre ayarla')
     parser.add_argument('--faster-pick-lift', action='store_true',
                         help='İki kolun kavrama sonrası 40 mm kaldırma ölçeğini 0.030 yap')
     parser.add_argument('--faster-empty-retreat', action='store_true',
@@ -488,6 +540,8 @@ def main():
                         help='Sol kolun 120 mm yatay raf çıkışında 0.040 ölçeğini dene')
     parser.add_argument('--faster-grasp-entry', action='store_true',
                         help='Boş tutucuyla son yaklaşmada iki kol için 0.045 ölçeğini dene')
+    parser.add_argument('--omit-idle-contacts', action='store_true',
+                        help='Görev dışı nesnelerin Gazebo temas sensörünü kaldır (--lighter-idle gerekir)')
     parser.add_argument('--lighter-idle',action='store_true',
                         help='Kuyruk dışı nesnelerin konumlarını 25 Hz ile yayınla, temaslarını ROS’a taşıma')
     parser.add_argument('--reuse-pregrasp', action='store_true',
@@ -538,6 +592,10 @@ def main():
         parser.error('--prewarm-release-gate için --adaptive-gate gerekiyor.')
     if args.adaptive_gate and args.verify != 'fast':
         parser.error('--adaptive-gate için --verify fast gerekiyor.')
+    if args.two_step_seating:
+        args.adaptive_seating = True
+    if args.omit_idle_contacts and not args.lighter_idle:
+        parser.error('--omit-idle-contacts için --lighter-idle gerekiyor.')
     if args.nvidia and not args.gui:
         parser.error('--nvidia için --gui gerekiyor.')
     child_env, nvidia_renderer = graphics_environment(args.nvidia)
@@ -551,7 +609,11 @@ def main():
                      FR3_PROFILE_COMPACT_ROUTES='1' if args.compact_routes else '0',
                      FR3_PROFILE_PREWARM_GATE='1' if args.prewarm_release_gate else '0',
                      FR3_PROFILE_ADAPTIVE_GATE='1' if args.adaptive_gate else '0',
+                     FR3_PROFILE_OMIT_IDLE_CONTACTS='1' if args.omit_idle_contacts else '0',
                      FR3_PROFILE_IDLE='1' if args.lighter_idle else '0',
+                     FR3_PROFILE_FINGERS='1' if args.adaptive_fingers else '0',
+                     FR3_PROFILE_TWO_STEP='1' if args.two_step_seating else '0',
+                     FR3_PROFILE_SEATING='1' if args.adaptive_seating else '0',
                      FR3_PROFILE_PICK_LIFT='1' if args.faster_pick_lift else '0',
                      FR3_PROFILE_EMPTY_RETREAT='1' if args.faster_empty_retreat else '0',
                      FR3_PROFILE_SHELF_EXIT='1' if args.faster_shelf_exit else '0',
@@ -689,6 +751,8 @@ def main():
     stats.update(compact_routes=args.compact_routes)
     stats.update(prewarm_release_gate=args.prewarm_release_gate, prewarmed_tasks=sorted(prewarmed))
     stats.update(adaptive_gate=args.adaptive_gate, gate_windows=gate_windows)
+    stats.update(adaptive_fingers=args.adaptive_fingers)
+    stats.update(adaptive_seating=args.adaptive_seating, two_step_seating=args.two_step_seating)
     stats.update(faster_pick_lift=args.faster_pick_lift)
     stats.update(faster_empty_retreat=args.faster_empty_retreat)
     stats.update(faster_shelf_exit=args.faster_shelf_exit)
@@ -700,6 +764,8 @@ def main():
                  light_gui_configured=light_config)
     reports = list(folder.glob('simulation_runs/*/report.json'))
     report = json.loads(reports[0].read_text()) if len(reports)==1 else {}
+    stats.update(omit_idle_contacts=args.omit_idle_contacts,
+                 idle_contacts_omitted=report.get('idle_contacts_omitted', []))
     stats.update(lighter_idle=args.lighter_idle,idle_pose_25hz=report.get('idle_pose_25hz',[]))
     expected_idle = set(inv.data['objects']) - {t['object_id'] for t in inv.data['tasks']} if args.lighter_idle else set()
     stats.update(result=report.get('status'),queue_s=report.get('elapsed_s'),
@@ -745,6 +811,7 @@ def main():
                 for arm in ('left', 'right') for i in range(len(routes))))
             or (args.align_scale != .030 and any(
                 summary['table_alignments'].get(str(i), {}).get('scale') != args.align_scale for i in range(len(routes))))
+            or sorted(stats['idle_contacts_omitted']) != (sorted(expected_idle) if args.omit_idle_contacts else [])
             or set(stats['idle_pose_25hz']) != expected_idle
             or (args.adaptive_cross_timing and any(
                 not summary['table_crossings'].get(str(i), {}).get('enabled')

@@ -19,6 +19,7 @@
 #include "fr3_cooperative_control/controllers.hpp"
 #include "checked_timing.hpp"
 #include "free_motion.hpp"
+#include "finger_settle.hpp"
 #include "table_timing_policy.hpp"
 #include "verification_windows.hpp"
 #include "prism_grasp_geometry.hpp"
@@ -79,8 +80,12 @@ public:
         (close && r.code==rclcpp_action::ResultCode::ABORTED && r.result && r.result->stalled),
         "Prism gripper action failed");
     }
-    std::this_thread::sleep_for(500ms);
-    std::lock_guard<std::mutex> lock(mutex_);
+    const bool adaptive=node_->has_parameter("adaptive_fingers") && node_->get_parameter("adaptive_fingers").as_bool();
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto start=Wall::now();
+    const bool early=prism_test::waitForFingers(lock,adaptive,stamps_,q_,close,contact_position,position);
+    if(adaptive) RCLCPP_INFO(node_->get_logger(),"FINGER SETTLE: early=%d wait_ms=%.1f",early,
+      std::chrono::duration<double,std::milli>(Wall::now()-start).count());
     for(int i=0;i<2;++i) {
       require(Wall::now()-stamps_[i]<1s,"Prism finger state stale");
       require(close ? q_[i]>contact_position-.0015 && q_[i]<contact_position+.002 : std::abs(q_[i]-position)<.001,
@@ -592,9 +597,10 @@ class Test {
     for(int step=0;step<10;++step) {
       const auto current=tracker_.stable();const double gap=bottom(current)-place_surface_;
       require(gap>=-.0003 && tilt(current)<.00873,"Prism seating penetration/tilt too large");
-      RCLCPP_INFO(n_->get_logger(),"PRISM SEAT step=%d gap=%.4f mm contact=%d",step,gap*1000,supported());
-      if(supported() && gap<=0) {seated=true;break;}
-      const double amount=std::min(.0005,std::max(.00005,gap+.0001));
+      const bool contact=supported();
+      RCLCPP_INFO(n_->get_logger(),"PRISM SEAT step=%d gap=%.4f mm contact=%d",step,gap*1000,contact);
+      if(contact && gap<=0) {seated=true;break;}
+      const double amount=prism_test::measuredSeatStep(n_,gap,step==0,contact);
       require(gap>-.0001,"No valid support despite bounded pedestal contact depth");
       goal=g.getCurrentPose().pose;goal.position.z-=amount;
       auto seat=path(scene(),goal,.01,true,HeldPath::table_seat);execute(seat,true);motion_.waitAt(&goal,.00015,.0015);

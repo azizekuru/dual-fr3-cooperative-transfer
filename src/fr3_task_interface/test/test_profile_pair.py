@@ -14,6 +14,24 @@ profile = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / '
 
 
 class ProfilePairTest(unittest.TestCase):
+    def test_finger_metrics(self):
+        result = profile['finger_metrics']([
+            '[queue_left_1]: FINGER SETTLE: early=1 wait_ms=140.0',
+            'PRISM FINGERS: 20 / 20 mm',
+            '[queue_right_0]: FINGER SETTLE: early=0 wait_ms=500.0'])
+        self.assertEqual(result, dict(commands=2, early=1, wait_s=.64))
+
+    def test_seating_metrics_first_contact(self):
+        result = profile['seating_metrics']([
+            '[10.0] [queue_left_1]: PRISM SEAT step=0 gap=2 mm contact=0',
+            '[10.1] [queue_left_1]: ADAPTIVE SEAT: gap=2 mm',
+            '[11.0] [queue_right_0]: PRISM SHELF SEAT step=0 gap=0 mm support=1',
+            '[12.5] [queue_left_1]: PRISM SEAT step=1 gap=0 mm contact=1',
+            '[14.5] [queue_left_1]: PRISM SEAT step=2 gap=0 mm contact=1'])
+        self.assertEqual(result['adaptive'], ['queue_left_1'])
+        self.assertEqual(result['first_contact']['queue_left_1'], dict(steps=1, seconds=2.5))
+        self.assertEqual(result['first_contact']['queue_right_0']['steps'], 0)
+
     def test_alignment_options(self):
         parser = argparse.ArgumentParser(exit_on_error=False)
         profile['alignment_options'](parser)

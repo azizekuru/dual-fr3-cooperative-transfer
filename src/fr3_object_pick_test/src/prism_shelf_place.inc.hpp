@@ -90,10 +90,12 @@
     for(int i=0;i<12;++i) {
       const auto p=box_.stable();const double gap=bottom(p)-shelf_surface_;
       require(gap>=-.0003 && shelfTilt(p)<.00873,"Shelf seating penetration/tilt too large");
-      RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SEAT step=%d gap=%.4f mm support=%d",i,gap*1000,shelfSupported());
-      if(shelfSupported() && gap<=.00005) {seated=true;break;}
+      const bool contact=shelfSupported();
+      RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SEAT step=%d gap=%.4f mm support=%d",i,gap*1000,contact);
+      if(contact && gap<=.00005) {seated=true;break;}
       require(gap>-.0001,"Shelf sensor support missing at bounded contact depth");
-      goal=right_.group().getCurrentPose().pose;goal.position.z-=std::min(.0005,std::max(.00005,gap+.0001));
+      goal=right_.group().getCurrentPose().pose;
+      goal.position.z-=prism_test::measuredSeatStep(n_,gap,i==0,contact);
       auto leg=path(right_,scene(right_),goal,.01,true);execute(right_,leg,true);right_.waitAt(&goal,.00015,.0015);
     }
     require(seated,"Shelf support not established; gripper remains closed");shelfSupportWindow(windows_.support);

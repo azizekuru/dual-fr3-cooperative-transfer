@@ -167,13 +167,19 @@ def setup(context):
     remaps = [('/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/table_contacts/contact','/placement/table_contacts')]
     idle = idle_objects(records, tasks, enabled=os.environ.get('FR3_PROFILE_IDLE') == '1',
                         live=live, probe=occupied_table_probe)
+    omit_idle_contacts = (bool(idle) and not clear_occupied_table and
+                          os.environ.get('FR3_PROFILE_OMIT_IDLE_CONTACTS') == '1')
+    status['idle_contacts_omitted'] = []
     if idle:
         status['idle_pose_25hz'] = sorted(idle)
         print(f'IDLE POSE 25 Hz: {sorted(idle)}',flush=True)
     for record in records:
         binding = object_binding(record['object_id']);model_file = folder/(record['object_id']+'.sdf')
         passive = record['object_id'] in idle
-        ET.ElementTree(object_model(template,record,idle=passive)).write(model_file)
+        ET.ElementTree(object_model(template,record,idle=passive,
+                                    omit_idle_contacts=omit_idle_contacts)).write(model_file)
+        if passive and omit_idle_contacts:
+            status['idle_contacts_omitted'].append(record['object_id'])
         center = record['center']
         actions.append(Node(package='ros_gz_sim',executable='create',name='spawn_'+record['object_id'],output='screen',
             arguments=['-world','empty','-name',record['object_id'],'-allow_renaming','false','-file',str(model_file),
@@ -225,6 +231,9 @@ def setup(context):
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
                             'faster_grasp_entry': os.environ.get('FR3_PROFILE_ENTRY') == '1',
+                            'adaptive_fingers': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_FINGERS') == '1',
+                            'two_step_seating': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_TWO_STEP') == '1',
+                            'adaptive_seating': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_SEATING') == '1',
                             'faster_pick_lift': os.environ.get('FR3_PROFILE_PICK_LIFT') == '1',
                             'compact_route_buffers': os.environ.get('FR3_PROFILE_COMPACT_ROUTES') == '1',
                             'faster_empty_retreat': os.environ.get('FR3_PROFILE_EMPTY_RETREAT') == '1',

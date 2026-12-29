@@ -1,10 +1,22 @@
 #pragma once
+#include "seating_step.hpp"
 #include <chrono>
 
 #include <moveit/move_group_interface/move_group_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 namespace prism_test {
+inline double measuredSeatStep(const rclcpp::Node::SharedPtr & node, double gap,
+                               bool first, bool supported) {
+  const bool enabled = node->has_parameter("adaptive_seating") &&
+                       node->get_parameter("adaptive_seating").as_bool();
+  const bool two_step = node->has_parameter("two_step_seating") &&
+                        node->get_parameter("two_step_seating").as_bool();
+  const double step = seatingStep(gap, first, supported, enabled, two_step);
+  if (step > .0005)
+    RCLCPP_INFO(node->get_logger(), "ADAPTIVE SEAT: gap=%.4f mm step=%.4f mm", gap*1000, step*1000);
+  return step;
+}
 // Each instance covers one local path computation. Both actors can run concurrently.
 struct RouteProfile {
   using Clock=std::chrono::steady_clock;

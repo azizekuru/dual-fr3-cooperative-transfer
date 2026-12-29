@@ -57,13 +57,22 @@ def idle_objects(records, tasks, *, enabled, live, probe):
     return ids - active
 
 
-def object_model(template, record, *, idle=False):
+def object_model(template, record, *, idle=False, omit_idle_contacts=False):
     root = ET.parse(template).getroot();root.find('model').set('name', record['object_id'])
     if idle:
         rate = root.find(".//plugin[@name='gz::sim::systems::PosePublisher']/update_frequency")
         if rate is None:
             raise ValueError('Missing pose publisher for idle object')
         rate.text = '25'
+        if omit_idle_contacts:
+            # Only the observation sensor is unused. Keep the collision and contact surface.
+            sensors = [(link, sensor) for link in root.findall('./model/link')
+                       for sensor in link.findall("sensor[@name='box_contacts']")
+                       if sensor.get('type') == 'contact']
+            if len(sensors) != 1:
+                raise ValueError('Expected one box_contacts sensor on idle object')
+            link, sensor = sensors[0]
+            link.remove(sensor)
     spec = record['spec'];g = geometry(spec);physical = properties(spec)
     for parent in root.findall('.//geometry'):
         for child in list(parent):

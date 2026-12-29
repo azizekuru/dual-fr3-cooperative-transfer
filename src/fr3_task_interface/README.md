@@ -535,7 +535,31 @@ masa izinleri değişmez. Seçenek kullanılmadığında katsayı 0,030'dur.
 Karşılaştırmada diğer seçenekleri sabit tutun. Uç nokta hız sınırları
 nedeniyle katsayıdaki artış plan süresine aynı oranda yansımayabilir.
 
+### Tutucu geri bildirimi
+
+Sabit Gazebo kuyruğunda `--adaptive-fingers` iki parmak da hedef aralığındaysa
+ve en az 120 ms boyunca en az dört yeni ölçüm ilk değerden 0,05 mm içinde
+kalırsa 500 ms beklemeyi erken bitirir. Diğer durumlarda mevcut bekleme ve
+son kontroller uygulanır. İki tutucunun beklemeleri aynı ana denk gelebilir.
+Raporlanan toplam doğrudan görev süresinden çıkarılamaz.
+
+### İlk temas ölçümü
+
+`profile_pair.py --adaptive-seating` ilk temassız adımda en az 0,55 mm
+boşluk hedefler. `--two-step-seating` bu seçeneği etkinleştirir ve yalnızca
+1,80–2,03 mm başlangıç boşluğunda hedefi 0,38 mm yapar. İlk hareket en fazla
+1,65 mm olur. Sonraki adımlar güncel ölçümle en fazla 0,50 mm ilerler.
+İki adım bir hedeftir. Destek doğrulanmazsa mevcut deneme sınırları geçerlidir.
+Özet, ilk temasın kaç yerleştirmede ikinci adımda algılandığını gösterir.
+
 ### Görev dışındaki nesnelerin veri yükü
+
+Sabit kuyrukta `--lighter-idle --omit-idle-contacts` birlikte kullanıldığında
+Gazebo yalnızca görev dışı nesnelerin temas sensörlerini kaldırır. Çarpışma
+geometrisi ve konum takibi korunur. Canlı oturumlar ve dolu masa denemeleri
+etkilenmez. `profile.json` içindeki `idle_contacts_omitted` listesi beklenen
+nesnelerle karşılaştırılır. Etkiyi ölçmek için aynı testi yalnızca
+`--omit-idle-contacts` seçeneğini çıkararak tekrarlayın.
 
 Sabit kuyruk ölçümünde `profile_pair.py --lighter-idle` seçeneği, listedeki
 hiçbir görevde taşınmayacak nesnelerin Gazebo konum yayınını 100 Hz'den
