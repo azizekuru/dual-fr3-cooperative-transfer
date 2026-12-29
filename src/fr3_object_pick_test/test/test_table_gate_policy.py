@@ -18,6 +18,22 @@ class GateWindowTests(unittest.TestCase):
     def test_complete_evidence(self):
         self.assertTrue(gate_window_ready(**self.args))
 
+    def test_wait_for_late_joint_feedback_then_accept(self):
+        for arm in ('left','right'):
+            for times in ([], [.7,.9], [.6,.7,.9], [-.9,-.5,0.]):
+                with self.subTest(arm=arm,times=times):
+                    samples = self.args['samples'].copy()
+                    samples[arm] = [(t,[0.]*7,[0.]*7) for t in times]
+                    self.assertFalse(gate_window_ready(**{**self.args,'samples':samples}))
+                    samples[arm] = [(.4,[0.]*7,[0.]*7),(.7,[0.]*7,[0.]*7),(.9,[0.]*7,[0.]*7)]
+                    self.assertTrue(gate_window_ready(**{**self.args,'samples':samples}))
+
+    def test_one_incomplete_arm_does_not_hide_motion_in_other(self):
+        self.args['samples']['left'] = []
+        self.args['samples']['right'][-1][2][0] = .1
+        with self.assertRaises(ValueError):
+            gate_window_ready(**self.args)
+
     def test_no_early_permission(self):
         for change in [dict(elapsed=.99), dict(now_ns=1599999999), dict(start_ns=0),
                        dict(now_ns=900000000), dict(joint_stamps=dict(left=1590000000)),

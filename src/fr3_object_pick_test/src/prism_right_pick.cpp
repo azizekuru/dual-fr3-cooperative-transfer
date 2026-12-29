@@ -115,6 +115,9 @@ class RightPick {
   const char * direct_label_="DIRECT CUBE IK";
   const char * directLabel() const { return direct_label_; }
   double shelf_transit_scale_=.03;
+  double entry_scale_=.03;
+  double lift_scale_=.02;
+  double retreat_scale_=.03;
   bool reduce_shelf_timing_points_=false;
   using ShelfRoute=std::array<std::optional<moveit_msgs::msg::RobotTrajectory>,6>;
   bool searchMode() const {return stage_=="shelf_search" || stage_=="shelf_entry" || stage_=="shelf_place";}
@@ -607,12 +610,12 @@ class RightPick {
           auto s=base->diff();s->setCurrentState(st);
           s->getAllowedCollisionMatrixNonConst().setEntry(object_id_,names_.left_finger,true);
           s->getAllowedCollisionMatrixNonConst().setEntry(object_id_,names_.right_finger,true);
-          auto entry=path(right_,s,pick,.03);auto closed=entry.getLastWayPoint();
+          auto entry=path(right_,s,pick,entry_scale_);auto closed=entry.getLastWayPoint();
           closed.setVariablePosition(names_.finger_joint_prefix+"1",width_/2);closed.setVariablePosition(names_.finger_joint_prefix+"2",width_/2);closed.update();
           auto held_scene=s->diff();held_scene->setCurrentState(closed);
           moveit_msgs::msg::AttachedCollisionObject a;a.link_name=names_.tcp;a.touch_links={names_.left_finger,names_.right_finger};a.object.id=object_id_;a.object.operation=a.object.ADD;
           require(held_scene->processAttachedCollisionObjectMsg(a),"Right prism probe attachment failed");
-          Pose up=pick;up.position.z+=.04;auto lift=path(right_,held_scene,up,.02);
+          Pose up=pick;up.position.z+=.04;auto lift=path(right_,held_scene,up,lift_scale_);
           if(stage_!="pick") {
             auto carry=held_scene->diff();carry->setCurrentState(lift.getLastWayPoint());
             carry->getAllowedCollisionMatrixNonConst().setEntry(object_id_,"table_link",false);
@@ -700,7 +703,8 @@ class RightPick {
           require(right_.scene().applyCollisionObject(object(initial_)),"Could not restore exact prism");
           moved=true;execute(right_,plan.trajectory,false,paired_.enabled());right_.waitAt(&pre,.001,.003);
           right_.setBoxCollisions({{names_.left_finger,true},{names_.right_finger,true}});
-          auto entry=path(right_,scene(right_),pick,.03,false,false,false,false,/*grasp_entry=*/true);
+          auto entry=path(right_,scene(right_),pick,entry_scale_,false,false,false,false,/*grasp_entry=*/true);
+          RCLCPP_INFO(n_->get_logger(),"GRASP ENTRY PLAN: scale=%.3f duration=%.3f sim s",entry_scale_,entry.getDuration());
           execute(right_,entry,false,paired_.enabled());right_.waitAt(&pick,.0005,.003);
           return;
         }catch(const std::exception & e) {
@@ -749,6 +753,10 @@ public:
     if(!n->has_parameter("reuse_checked_shelf_route")) n->declare_parameter("reuse_checked_shelf_route",false);
     reuse_checked_shelf_route_=n->get_parameter("reuse_checked_shelf_route").as_bool();
     if(!n_->has_parameter("faster_shelf_transit")) n_->declare_parameter("faster_shelf_transit",false);
+    entry_scale_=prism_test::graspEntryScale(n_);
+    lift_scale_=prism_test::pickLiftScale(n_);
+    if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
+      retreat_scale_=.045;
     carry_limits_.configure(n_);
     shelf_transit_scale_=(carry_limits_.customTransit() || prism_test::speedStage1(n_)) ? carry_limits_.transitScale() :
       (n_->get_parameter("faster_shelf_transit").as_bool() ? .045 : .03);
@@ -839,7 +847,9 @@ public:
     const auto attach_end=Wall::now()+5s;
     while(right_.scene().getAttachedObjects({object_id_}).empty() && Wall::now()<attach_end) std::this_thread::sleep_for(100ms);
     require(!right_.scene().getAttachedObjects({object_id_}).empty(),"Right planning attachment unavailable");
-    Pose up=tcp;up.position.z+=.04;auto lift=path(right_,scene(right_),up,.02);execute(right_,lift,true,paired_.enabled());right_.waitAt(&up,.001,.003);
+    Pose up=tcp;up.position.z+=.04;auto lift=path(right_,scene(right_),up,lift_scale_);
+    RCLCPP_INFO(n_->get_logger(),"PICK LIFT PLAN: scale=%.3f duration=%.3f sim s",lift_scale_,lift.getDuration());
+    execute(right_,lift,true,paired_.enabled());right_.waitAt(&up,.001,.003);
     const auto lifted=box_.stable();const double rise=lifted.position.z-initial_.position.z;
     require(std::abs(rise-.04)<.005 && (fc::point(lifted)-fc::point(initial_)).head<2>().norm()<.005,"Right physical prism did not follow 40 mm lift");
     right_.setBoxCollisions({{"table_link",false}});right_.checkStartState("RIGHT PRISM LIFTED");

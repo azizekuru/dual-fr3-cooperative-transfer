@@ -121,6 +121,10 @@ class Test {
   std::string table_gate_service_;
   enum class HeldPath {vertical_lift, shelf_exit, table_carry, table_alignment, table_seat};
   double alignment_scale_=.03;
+  double entry_scale_=.03;
+  double lift_scale_=.02;
+  double retreat_scale_=.04;
+  double shelf_exit_scale_=.03;
   Eigen::Vector3d table_center_,table_size_,carry_target_;
   std::vector<std::array<double,6>> environment_;
   bool table_monitor_=false;
@@ -468,7 +472,7 @@ class Test {
     retreat.orientation.w=q.w();retreat.orientation.x=q.x();retreat.orientation.y=q.y();retreat.orientation.z=q.z();
     const Eigen::Vector3d out=tf.translation()-.12*tf.linear().col(2);
     retreat.position.x=out.x();retreat.position.y=out.y();retreat.position.z=out.z();
-    auto free_path=path(s,retreat,.04);
+    auto free_path=path(s,retreat,retreat_scale_);
     RCLCPP_INFO(n_->get_logger(),"PRISM PLACE PREFLIGHT PASSED: yaw=%.0f deg; descent, supported opening and free retreat checked (%zu points)",yaw*180/M_PI,free_path.getWayPointCount());
   }
   bool table_permitted_=false;
@@ -569,7 +573,9 @@ class Test {
     supportWindow(windows_.support);
     goal=g.getCurrentPose().pose;const Eigen::Vector3d out=-.12*(fc::rotation(goal)*Eigen::Vector3d::UnitZ());
     goal.position.x+=out.x();goal.position.y+=out.y();goal.position.z+=out.z();
-    auto retreat=path(scene(),goal,.04,true);execute(retreat,false);motion_.waitAt(&goal,.001,.003);
+    auto retreat=path(scene(),goal,retreat_scale_,true);
+    RCLCPP_INFO(n_->get_logger(),"EMPTY RETREAT PLAN: scale=%.3f duration=%.3f sim s",retreat_scale_,retreat.getDuration());
+    execute(retreat,false);motion_.waitAt(&goal,.001,.003);
     motion_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});
     motion_.checkStartState("PRISM RELEASED");
     const auto start=n_->now();const auto wall=Wall::now();
@@ -648,9 +654,23 @@ public:
     require(fc::waitForControllers(n_,{"arm_1_controller","left_gripper_controller","left_gripper_finger2_controller"},90s),
       "Controllers unavailable");
     motion_.connect();auto & g=motion_.group();g.setEndEffectorLink(names_.tcp);g.setPoseReferenceFrame("world");
+    entry_scale_=prism_test::graspEntryScale(n_);
+    lift_scale_=prism_test::pickLiftScale(n_);
+    if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
+      retreat_scale_=.06;
+    if(n_->has_parameter("faster_shelf_exit") && n_->get_parameter("faster_shelf_exit").as_bool())
+      shelf_exit_scale_=.04;
     carry_limits_.configure(n_);
     if(n_->has_parameter("faster_table_align") && n_->get_parameter("faster_table_align").as_bool())
       alignment_scale_=.045;
+    if(n_->has_parameter("table_align_060") && n_->get_parameter("table_align_060").as_bool()) {
+      require(alignment_scale_==.03,"Select only one table alignment scale");
+      alignment_scale_=.060;
+    }
+    if(n_->has_parameter("table_align_080") && n_->get_parameter("table_align_080").as_bool()) {
+      require(alignment_scale_==.03,"Select only one table alignment scale");
+      alignment_scale_=.080;
+    }
     motion_.setCarryLinearLimit(.10);
     g.setPlanningTime(10);g.setNumPlanningAttempts(3);
     prism_test::configureFreeMotion(n_,g);
@@ -697,19 +717,19 @@ public:
         } else if(stage_=="table_place" && placement_qualified) return false;
         try {
           auto s=rank_carry ? base->diff() : base;
-          s->setCurrentState(st);auto entry=path(s,pick,.03);
+          s->setCurrentState(st);auto entry=path(s,pick,entry_scale_);
           auto held=s->diff();auto closed=entry.getLastWayPoint();
           closed.setVariablePosition(names_.finger_joint_prefix+"1",dims_.x()/2.);
           closed.setVariablePosition(names_.finger_joint_prefix+"2",dims_.x()/2.);closed.update();
           attach(held,closed,initial_);Pose up=pick;up.position.z+=.04;
           // Only the initial resting contact is tolerated; geometry remains above board.
           held->getAllowedCollisionMatrixNonConst().setEntry(object_id_,"shelf_1_link",true);
-          auto lift=path(held,up,.02);
+          auto lift=path(held,up,lift_scale_);
           if(stage_!="pick") {
             auto exit_scene=held->diff();exit_scene->setCurrentState(lift.getLastWayPoint());
             exit_scene->getAllowedCollisionMatrixNonConst().setEntry(object_id_,"shelf_1_link",false);
             Pose out=up;out.position.y+=.12;
-            auto exit=path(exit_scene,out,.03,false,HeldPath::shelf_exit);
+            auto exit=path(exit_scene,out,shelf_exit_scale_,false,HeldPath::shelf_exit);
             if(!defer_table_plan_ && (stage_=="table_hold" || stage_=="table_place")) {
               exit_scene->setCurrentState(exit.getLastWayPoint());
               qualifyTableRoute(exit_scene,stage_=="table_place");
@@ -804,7 +824,8 @@ public:
       });
     } else motion_.executePlan(fc::PlanOptions{},nullptr);
     motion_.waitAt(&pre,.001,.01);
-    auto entry=path(scene(),pick,.03,true,HeldPath::vertical_lift,nullptr,/*grasp_entry=*/true);
+    auto entry=path(scene(),pick,entry_scale_,true,HeldPath::vertical_lift,nullptr,/*grasp_entry=*/true);
+    RCLCPP_INFO(n_->get_logger(),"GRASP ENTRY PLAN: scale=%.3f duration=%.3f sim s",entry_scale_,entry.getDuration());
     execute(entry,false,paired_.enabled());motion_.waitAt(&pick,.0005,.003);
     const auto before=tracker_.stable();require((fc::point(before)-fc::point(initial_)).norm()<.001,"Prism moved before closure");
     hand_.command(true,-1,dims_.x());RCLCPP_INFO(n_->get_logger(),"PRISM POST CLOSE: checking stable physical pose");const auto grasped=tracker_.stable();
@@ -822,7 +843,8 @@ public:
     require(!motion_.scene().getAttachedObjects({object_id_}).empty(),"Planning prism attachment unavailable");
     RCLCPP_INFO(n_->get_logger(),"PRISM POST CLOSE: planning checked lift");
     auto held=scene();held->getAllowedCollisionMatrixNonConst().setEntry(object_id_,"shelf_1_link",true);
-    Pose up=tcp;up.position.z+=.04;auto lift=path(held,up,.02,true);
+    Pose up=tcp;up.position.z+=.04;auto lift=path(held,up,lift_scale_,true);
+    RCLCPP_INFO(n_->get_logger(),"PICK LIFT PLAN: scale=%.3f duration=%.3f sim s",lift_scale_,lift.getDuration());
     execute(lift,true,paired_.enabled());motion_.waitAt(&up,.001,.003);
     const auto lifted=tracker_.stable();const double rise=lifted.position.z-initial_.position.z;
     require(std::abs(rise-.04)<.005,"Physical prism did not rise 40 mm");
@@ -836,7 +858,8 @@ public:
     const auto before_exit=tracker_.stable();
     Pose out=g.getCurrentPose().pose;out.position.y+=.12;
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF EXIT START: 120 mm at lifted height; full rack collisions enabled");
-    auto exit=path(scene(),out,.03,true,HeldPath::shelf_exit);
+    auto exit=path(scene(),out,shelf_exit_scale_,true,HeldPath::shelf_exit);
+    RCLCPP_INFO(n_->get_logger(),"SHELF EXIT PLAN: scale=%.3f duration=%.3f sim s",shelf_exit_scale_,exit.getDuration());
     execute(exit,true,paired_.enabled());motion_.waitAt(&out,.001,.003);
     const auto after_exit=tracker_.stable();
     const Eigen::Vector3d moved=fc::point(after_exit)-fc::point(before_exit);

@@ -221,6 +221,9 @@ def setup(context):
             forecast = {'previous_object': previous['object_id'], 'previous_destination': destination}
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
+                            'faster_grasp_entry': os.environ.get('FR3_PROFILE_ENTRY') == '1',
+                            'faster_pick_lift': os.environ.get('FR3_PROFILE_PICK_LIFT') == '1',
+                            'faster_empty_retreat': os.environ.get('FR3_PROFILE_EMPTY_RETREAT') == '1',
                             'speed_stage1': speed_stage1, 'faster_carry': faster_carry,
                             'carry_stage2': carry_stage2, 'carry_stage3': carry_stage3,
                             'carry_scale_10': carry_scale_10}]
@@ -252,7 +255,10 @@ def setup(context):
                                 'queue_motion_action':paired_action if paired_left else '',
                                 'early_table':early and paired_left,
                                 'adaptive_gate':adaptive_gate and paired_left,
+                                'faster_shelf_exit':os.environ.get('FR3_PROFILE_SHELF_EXIT') == '1',
                                 'faster_table_align':os.environ.get('FR3_PROFILE_ALIGN') == '1',
+                                'table_align_060':os.environ.get('FR3_PROFILE_ALIGN') == '2',
+                                'table_align_080':os.environ.get('FR3_PROFILE_ALIGN') == '3',
                                 'table_wait_seconds':600 if paired_left else (480 if clear_occupied_table else 60),
                                 'table_gate_service':gate_services[index], **forecast}]))
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',

@@ -100,6 +100,20 @@ def phase_rates(events, task_count):
     return phases
 
 
+def fast_retreats_verified(plans, count):
+    return all(plans.get(f'{arm}_{i}', {}).get('scale') == scale
+               for arm, scale in (('left', .060), ('right', .045)) for i in range(count))
+
+
+def fast_lifts_verified(lifts, count):
+    for i in range(count):
+        for arm in ('left', 'right'):
+            plan = lifts.get(f'{arm}_{i}', {})
+            if plan.get('scale') != .030 or 'max_drift_mm' not in plan:
+                return False
+    return True
+
+
 def summarize(folder):
     """Keep overlapping stage timers separate from the motion time partition."""
     stats = json.loads((folder/'profile.json').read_text())
@@ -151,9 +165,33 @@ def summarize(folder):
     log = folder / 'run.log'
     transitions = []
     alignments = {}
+    entries = {}
+    exits = {}
+    retreats = {}
+    lifts = {}
     if log.is_file():
         with log.open(errors='replace') as lines:
             for line in lines:
+                lift = re.search(r'\[queue_(left|right)_(\d+)\]: PICK LIFT PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
+                if lift:
+                    lifts[f'{lift[1]}_{lift[2]}'] = dict(scale=float(lift[3]), planned_sim_s=float(lift[4]))
+                held = re.search(r'\[queue_(left|right)_(\d+)\]: PRISM (?:RIGHT )?PICK HOLD PASSED: .*?(?:rise|lift)=(\d+\.\d+) mm .*max_drift=(\d+\.\d+) mm max_angle=(\d+\.\d+) deg', line)
+                if held:
+                    key = f'{held[1]}_{held[2]}'
+                    if key in lifts:
+                        lifts[key].update(rise_mm=float(held[3]), max_drift_mm=float(held[4]), max_angle_deg=float(held[5]))
+                retreat = re.search(r'\[queue_(left|right)_(\d+)\]: EMPTY RETREAT PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
+                if retreat:
+                    retreats[f'{retreat[1]}_{retreat[2]}'] = dict(scale=float(retreat[3]), planned_sim_s=float(retreat[4]))
+                plan = re.search(r'\[queue_left_(\d+)\]: SHELF EXIT PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
+                if plan:
+                    exits[plan[1]] = dict(scale=float(plan[2]), planned_sim_s=float(plan[3]))
+                hold = re.search(r'\[queue_left_(\d+)\]: PRISM RETREAT HOLD PASSED: .*max_drift=(\d+\.\d+) mm', line)
+                if hold and hold[1] in exits:
+                    exits[hold[1]]['max_drift_mm'] = float(hold[2])
+                entry = re.search(r'\[queue_(left|right)_(\d+)\]: GRASP ENTRY PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
+                if entry:
+                    entries[f'{entry[1]}_{entry[2]}'] = dict(scale=float(entry[3]), planned_sim_s=float(entry[4]))
                 align = re.search(r'\[queue_left_(\d+)\]: TABLE ALIGN PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
                 if align:
                     alignments[align[1]] = dict(scale=float(align[2]), planned_sim_s=float(align[3]))
@@ -199,7 +237,8 @@ def summarize(folder):
         print('İki görev geçişinin tüm ortak hareketleri doğrulanamadı.')
     measured = stats['measured_s']
     consistent = abs(delta)<=max(2,stats['process_s']*.01)
-    stats.update(table_alignments=alignments)
+    stats['pick_lifts'] = lifts
+    stats.update(table_alignments=alignments, grasp_entries=entries, shelf_exits=exits, empty_retreats=retreats)
     stats.update(clock_delta_s=delta,clocks_consistent=consistent,paired_durations_sim_s=paired_durations,
                  event_counts=counts,stage_totals_s=totals)
     if len(scene_times) == 2 and scene_times[1] > scene_times[0]:
@@ -230,7 +269,42 @@ def summarize(folder):
     if alignments:
         print(f"Masa hizalama planları — {len(alignments)} görev, "
               f"{sum(a['planned_sim_s'] for a in alignments.values()):.2f} sim s")
+    for i, shape in enumerate(shapes.values()):
+        plan = exits.get(str(i))
+        if plan:
+            segment = str(8*(i-1)+3)
+            detail = f"Raftan çıkış {i+1} ({shape}) — sol plan {plan['planned_sim_s']:.2f} sim s"
+            if i and segment in paired_durations:
+                detail += f", ortak #{segment} {paired_durations[segment]:.2f} sim s"
+            if 'max_drift_mm' in plan:
+                detail += f", en yüksek sapma {plan['max_drift_mm']:.3f} mm"
+            print(detail)
+    for i in range(len(shapes)):
+        left, right = retreats.get(f'left_{i}'), retreats.get(f'right_{i}')
+        if left and right:
+            detail = (f"Boş geri çekilme {i+1} — masa {left['planned_sim_s']:.2f} sim s, "
+                      f"raf {right['planned_sim_s']:.2f} sim s")
+            segment = str(8*i+7)
+            if segment in paired_durations and str(i+1) in alignments:
+                detail += (f", sonraki hizalama {alignments[str(i+1)]['planned_sim_s']:.2f} sim s, "
+                           f"ortak #{segment} {paired_durations[segment]:.2f} sim s")
+            print(detail)
+    for i in range(len(shapes)):
+        for arm, label in (('left', 'sol'), ('right', 'sağ')):
+            plan = lifts.get(f'{arm}_{i}')
+            if plan and 'max_drift_mm' in plan:
+                print(f"Kaldırma {i+1} ({label}) — plan {plan['planned_sim_s']:.2f} sim s, "
+                      f"yükselme {plan['rise_mm']:.3f} mm, en yüksek sapma {plan['max_drift_mm']:.3f} mm")
+        segment = str(8*i+2)
+        if segment in paired_durations and f'left_{i+1}' in lifts and f'right_{i}' in lifts:
+            print(f"Ortak kaldırma #{segment} — {paired_durations[segment]:.3f} sim s")
     if paired_durations:
+        for i in range(1, len(shapes)):
+            left, right = entries.get(f'left_{i}'), entries.get(f'right_{i-1}')
+            segment = str(8*(i-1)+1)
+            if left and right and segment in paired_durations:
+                print(f"Kavrama yaklaşması #{segment} — sol {left['planned_sim_s']:.2f}, "
+                      f"sağ {right['planned_sim_s']:.2f}, ortak {paired_durations[segment]:.2f} sim s")
         if counts.get('forced_entry_tests'):
             print('Tanılama koşusu — giriş zamanlaması hatası kasıtlı tetiklendi.')
         print(f"Giriş zamanlaması yeniden hesaplandı — sol {counts.get('left_entry_recovered', 0)}, "
@@ -315,6 +389,16 @@ def graphics_environment(requested):
     return default, None
 
 
+def alignment_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--faster-table-align', dest='align_scale', action='store_const',
+                       const=.045, default=.030, help='Masa hizalama katsayısı 0,045')
+    group.add_argument('--table-align-060', dest='align_scale', action='store_const',
+                       const=.060, help='Gazebo deneyinde masa hizalama katsayısı 0,060')
+    group.add_argument('--table-align-080', dest='align_scale', action='store_const',
+                       const=.080, help='Gazebo deneyinde masa hizalama katsayısı 0,080')
+
+
 def main():
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
@@ -323,8 +407,15 @@ def main():
     from sensor_msgs.msg import JointState
     parser = argparse.ArgumentParser()
     parser.add_argument('--gui',action='store_true')
-    parser.add_argument('--faster-table-align',action='store_true',
-                        help='Gazebo’da sol kolun masa üzerindeki hizalama hızını artır')
+    alignment_options(parser)
+    parser.add_argument('--faster-pick-lift', action='store_true',
+                        help='İki kolun kavrama sonrası 40 mm kaldırma ölçeğini 0.030 yap')
+    parser.add_argument('--faster-empty-retreat', action='store_true',
+                        help='Bırakma sonrası 120 mm geri çekilmeyi hızlandır (masa 0.060, raf 0.045)')
+    parser.add_argument('--faster-shelf-exit', action='store_true',
+                        help='Sol kolun 120 mm yatay raf çıkışında 0.040 ölçeğini dene')
+    parser.add_argument('--faster-grasp-entry', action='store_true',
+                        help='Boş tutucuyla son yaklaşmada iki kol için 0.045 ölçeğini dene')
     parser.add_argument('--lighter-idle',action='store_true',
                         help='Kuyruk dışı nesnelerin konumlarını 25 Hz ile yayınla, temaslarını ROS’a taşıma')
     parser.add_argument('--reuse-pregrasp', action='store_true',
@@ -372,7 +463,11 @@ def main():
                      FR3_PROFILE_LIGHT_GUI='1' if args.light_gui else '0',
                      FR3_PROFILE_ADAPTIVE_GATE='1' if args.adaptive_gate else '0',
                      FR3_PROFILE_IDLE='1' if args.lighter_idle else '0',
-                     FR3_PROFILE_ALIGN='1' if args.faster_table_align else '0')
+                     FR3_PROFILE_PICK_LIFT='1' if args.faster_pick_lift else '0',
+                     FR3_PROFILE_EMPTY_RETREAT='1' if args.faster_empty_retreat else '0',
+                     FR3_PROFILE_SHELF_EXIT='1' if args.faster_shelf_exit else '0',
+                     FR3_PROFILE_ENTRY='1' if args.faster_grasp_entry else '0',
+                     FR3_PROFILE_ALIGN={.030:'0', .045:'1', .060:'2', .080:'3'}[args.align_scale])
     Path('log').mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir='log',prefix='pair_profile_')).resolve()
     print(folder,flush=True)
@@ -463,7 +558,9 @@ def main():
             writer.writerow(['monotonic_s','wall_s','sim_s','event'])
             for line in process.stdout:
                 log.write(line)
-                if 'IDLE POSE 25 Hz:' in line or 'TABLE ALIGN PLAN:' in line:
+                if any(marker in line for marker in ('IDLE POSE 25 Hz:', 'TABLE ALIGN PLAN:',
+                                                      'GRASP ENTRY PLAN:', 'SHELF EXIT PLAN:', 'EMPTY RETREAT PLAN:',
+                                                      'PICK LIFT PLAN:')):
                     print(line.strip(),flush=True)
                 if 'ADAPTIVE GATE WINDOW:' in line:
                     gate_windows += 1
@@ -492,7 +589,11 @@ def main():
     stats = samples.summary()
     stats.update(reuse_pregrasp=args.reuse_pregrasp, pregrasp_offered=offered)
     stats.update(adaptive_gate=args.adaptive_gate, gate_windows=gate_windows)
-    stats.update(faster_table_align=args.faster_table_align)
+    stats.update(faster_pick_lift=args.faster_pick_lift)
+    stats.update(faster_empty_retreat=args.faster_empty_retreat)
+    stats.update(faster_shelf_exit=args.faster_shelf_exit)
+    stats.update(faster_grasp_entry=args.faster_grasp_entry)
+    stats.update(faster_table_align=args.align_scale == .045, table_align_scale=args.align_scale)
     stats.update(process_s=time.monotonic()-start,wall_s=time.time()-epoch,gui=args.gui,
                  scene_checks=verified,exit_code=code,nvidia_requested=args.nvidia,
                  nvidia_probe_renderer=nvidia_renderer, light_gui_requested=args.light_gui,
@@ -534,8 +635,16 @@ def main():
             or stats['direct_prism'] != args.direct_prism
             or stats['paired_direct'] != args.paired_direct
             or stats['verify'] != args.verify
-            or (args.faster_table_align and any(
-                summary['table_alignments'].get(str(i), {}).get('scale') != .045 for i in range(len(routes))))
+            or (args.faster_pick_lift and not fast_lifts_verified(summary['pick_lifts'], len(routes)))
+            or (args.faster_empty_retreat and not fast_retreats_verified(summary['empty_retreats'], len(routes)))
+            or (args.faster_shelf_exit and any(
+                summary['shelf_exits'].get(str(i), {}).get('scale') != .040
+                or 'max_drift_mm' not in summary['shelf_exits'][str(i)] for i in range(len(routes))))
+            or (args.faster_grasp_entry and any(
+                summary['grasp_entries'].get(f'{arm}_{i}', {}).get('scale') != .045
+                for arm in ('left', 'right') for i in range(len(routes))))
+            or (args.align_scale != .030 and any(
+                summary['table_alignments'].get(str(i), {}).get('scale') != args.align_scale for i in range(len(routes))))
             or set(stats['idle_pose_25hz']) != expected_idle
             or (args.adaptive_gate and gate_windows != 2 * (len(routes)-1))
             or summary['event_counts'].get('paired_segments') != 8 * (len(routes)-1)

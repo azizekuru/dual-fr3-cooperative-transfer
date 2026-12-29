@@ -69,7 +69,7 @@
       const Eigen::Vector3d center=tcp.translation()-.12*tcp.linear().col(2);
       out.position.x=center.x();out.position.y=center.y();out.position.z=center.z();
       out.orientation.w=hand.w();out.orientation.x=hand.x();out.orientation.y=hand.y();out.orientation.z=hand.z();
-      auto retreat=path(right_,s,out,.03);
+      auto retreat=path(right_,s,out,retreat_scale_);
       RCLCPP_INFO(n_->get_logger(),"PRISM SHELF PLACE PREFLIGHT PASSED: descent=%zu retreat=%zu; opening swept and full robot collisions checked",down.getWayPointCount(),retreat.getWayPointCount());
       seating_=false;
     } catch(...) {seating_=false;throw;}
@@ -105,7 +105,9 @@
     require(right_.scene().applyCollisionObject(object(p)),"Could not restore released shelf prism");shelfSupportWindow(windows_.support);
     goal=right_.group().getCurrentPose().pose;const Eigen::Vector3d out=-.12*(fc::rotation(goal)*Eigen::Vector3d::UnitZ());
     goal.position.x+=out.x();goal.position.y+=out.y();goal.position.z+=out.z();
-    auto retreat=path(right_,scene(right_),goal,.03);execute(right_,retreat,false,early_table_);right_.waitAt(&goal,.001,.003);
+    auto retreat=path(right_,scene(right_),goal,retreat_scale_);
+    RCLCPP_INFO(n_->get_logger(),"EMPTY RETREAT PLAN: scale=%.3f duration=%.3f sim s",retreat_scale_,retreat.getDuration());
+    execute(right_,retreat,false,early_table_);right_.waitAt(&goal,.001,.003);
     right_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});right_.checkStartState("PRISM SHELF RELEASED");
     shelfSupportWindow(windows_.hold);const auto final=box_.fresh();
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF PLACE PASSED: r%dc%d xy_error=%.3f mm release_slip=%.3f mm tilt=%.3f deg bottom_gap=%.4f mm final=(%.5f,%.5f,%.5f); gripper open and withdrawn; inventory unchanged",target_row_,target_col_,(fc::point(final)-seat_goal_).head<2>().norm()*1000,release_slip_*1000,shelfTilt(final)*180/M_PI,(bottom(final)-shelf_surface_)*1000,final.position.x,final.position.y,final.position.z);

@@ -474,10 +474,57 @@ Aday elenirse `PREGRASP SEED REJECTED` sonrasında normal arama çalışır.
 Masa izni alındığında güncel sahneyle yapılan denetim korunur.
 Başarısız oturum önceki kayıtları değiştirmez.
 
+### Kavramadan sonra dikey kaldırma
+
+`profile_pair.py --faster-pick-lift` Gazebo'da iki kolun ilk 40 mm dikey
+kaldırması için zamanlama katsayısını 0,020'den 0,030'a çıkarır. Ön kontrol
+ve hareket aynı katsayıyı kullanır. Yatay raf çıkışı, park hareketi ve
+tutma kontrolleri değişmez.
+
+`summary.json` içindeki `pick_lifts` her kol ve görev için plan süresini,
+ölçülen yükselmeyi ve tutma kontrolünün bildirdiği en yüksek konum ve açı
+sapmasını içerir. Seçenek açıkken eksik tutma kaydı veya yanlış katsayı
+ölçümü başarısız kılar. Üçlü koşuda ortak kaldırma sürelerini #2 ve #10
+üzerinden karşılaştırın.
+
+### Bırakma sonrası boş tutucuyla geri çekilme
+
+`profile_pair.py --faster-empty-retreat` yalnızca nesne bırakıldıktan sonraki
+120 mm geri çekilme planlarını değiştirir. Simülasyonda sol kolun masadan
+çekilme ölçeği 0.040'tan 0.060'a, sağ kolun raftan çekilme ölçeği 0.030'dan
+0.045'e çıkar. Seçenek verilmezse eski ölçekler kullanılır. Her görev için
+iki kolun da seçilen ölçekleri bildirmesi gerekir.
+
+`empty_retreats` bölümünde her kolun eşleştirme öncesi plan süresi bulunur.
+Sağ kolun raftan çekilmesi bir sonraki nesnenin masaya hizalanmasıyla
+eşzamanlı olduğunda ortak süreyi de inceleyin. Bu iki süreyi toplamayın.
+
+### Yüklü sol kolun kaynak raftan çıkışı
+
+`profile_pair.py --faster-shelf-exit` simülasyonda 40 mm kaldırmadan sonraki
+120 mm yatay çıkışın hız ölçeğini 0.030'dan 0.040'a çıkarır. Ön kontrol ve
+uygulama aynı ölçeği kullanır. Kaldırma, tutma ve çarpışma kontrolleri korunur.
+`shelf_exits` her görev için sol kolun plan süresini ve tutma kontrolünde
+bildirilen en yüksek sapmayı kaydeder. İlk çıkış tek kolla yapılır. Sonraki
+çıkışlarda ortak süreyi de karşılaştırın (#3 ve üçlü görevde #11).
+Sağ kol daha uzun sürüyorsa sol kolun hızlanması ortak süreyi kısaltmayabilir.
+
+### Boş tutucuyla kavrama yaklaşması
+
+`profile_pair.py --faster-grasp-entry` iki kolun kavrama öncesi son yaklaşma
+ölçeğini 0.030'dan 0.045'e çıkarır. Ön kontrolde ve hareket planında aynı
+ölçek kullanılır. Kapanma, kaldırma ve yüklü taşıma ayarları korunur.
+Rapordaki `grasp_entries` her kolun eşleştirmeden önceki plan süresini gösterir.
+Ortak hareket süresini karşılaştırmak için #1 ve üçlü görevde #9'a bakın.
+Seçenek açıkken bir kolun ölçek kaydı eksik veya farklıysa ölçüm başarısız sayılır.
+
 ### Masa üzerinde hizalama
 
 Gazebo deneyinde `--faster-table-align` sol kolun masa üzerinde nesneyi
 hizalama adımının eklem zamanlama katsayısını 0,030'dan 0,045'e çıkarır.
+0,060 için `--table-align-060`, 0,080 için `--table-align-080` kullanın.
+Üç seçenekten yalnızca birini seçin. Her görevde `TABLE ALIGN PLAN`
+satırındaki katsayı istenen deney değeriyle karşılaştırılır.
 Ön kontrol ve yürütmede aynı katsayı kullanılır. Uç nokta hız sınırları
 0,10 m/s ve 0,30 rad/s olarak kalır. Son indirme, kavrayıcı açma ve
 masa izinleri değişmez. Seçenek kullanılmadığında katsayı 0,030'dur.
@@ -485,6 +532,8 @@ masa izinleri değişmez. Seçenek kullanılmadığında katsayı 0,030'dur.
 `summary.json` içindeki `table_alignments` eşzamanlama öncesi plan sürelerini,
 `paired_durations_sim_s` ise iki kol için ortak plan sürelerini gösterir.
 Üçlü görevde 7 ve 15 numaralı ortak hareketleri ve toplam süreyi kıyaslayın.
+Karşılaştırmada diğer seçenekleri sabit tutun. Uç nokta hız sınırları
+nedeniyle katsayıdaki artış plan süresine aynı oranda yansımayabilir.
 
 ### Görev dışındaki nesnelerin veri yükü
 

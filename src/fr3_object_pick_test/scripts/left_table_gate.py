@@ -15,7 +15,7 @@ from moveit_msgs.msg import PlanningSceneComponents
 from moveit_msgs.srv import GetPlanningScene
 from std_srvs.srv import Trigger
 sys.path.insert(0, str(Path(get_package_share_directory('fr3_object_pick_test'))/'launch'))
-from table_gate_policy import validate_gate, validate_stationary, gate_window_ready
+from table_gate_policy import validate_gate, validate_stationary, gate_window_ready, has_feedback_window
 
 
 def main():
@@ -78,7 +78,10 @@ def main():
                 if start_ns <= 0:
                     start_ns=sim
                 if now-start > 18:
-                    raise RuntimeError('Adaptive table gate missing fresh simulation feedback')
+                    evidence = ', '.join(
+                        f'{arm}: count={len(rows)} span={rows[-1][0]-rows[0][0]:.3f}s age={now-rows[-1][0]:.3f}s'
+                        if rows else f'{arm}: no samples' for arm, rows in joint_samples.items())
+                    raise RuntimeError('Adaptive table gate missing fresh simulation feedback — ' + evidence)
                 return gate_window_ready(now-start,start_ns,sim,joint_stamp,stamps,ids,joint_samples,now)
             wait(window_ready)
             node.get_logger().info(f'ADAPTIVE GATE WINDOW: wall={time.monotonic()-start:.3f} s')
@@ -91,7 +94,7 @@ def main():
             now=time.monotonic()
             for arm in ('right','left') if check_both else ('right',):
                 samples=joint_samples[arm]
-                if len(samples)<3 or samples[-1][0]-samples[0][0]<.5 or now-samples[-1][0]>=1:
+                if not has_feedback_window(samples,now):
                     return False
                 validate_stationary(samples,now,arm)
             return True

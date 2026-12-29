@@ -1,3 +1,4 @@
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -13,6 +14,97 @@ profile = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / '
 
 
 class ProfilePairTest(unittest.TestCase):
+    def test_alignment_options(self):
+        parser = argparse.ArgumentParser(exit_on_error=False)
+        profile['alignment_options'](parser)
+        self.assertEqual(parser.parse_args([]).align_scale, .030)
+        self.assertEqual(parser.parse_args(['--faster-table-align']).align_scale, .045)
+        self.assertEqual(parser.parse_args(['--table-align-060']).align_scale, .060)
+        self.assertEqual(parser.parse_args(['--table-align-080']).align_scale, .080)
+        for other in ('--faster-table-align', '--table-align-060'):
+            with self.assertRaises(argparse.ArgumentError):
+                parser.parse_args([other, '--table-align-080'])
+        with self.assertRaises(argparse.ArgumentError):
+            parser.parse_args(['--faster-table-align', '--table-align-060'])
+
+    def test_lift_measurements_follow_actors_across_overlapping_tasks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n1,PAIRED START: segment=2 duration=7.811 sim s\n')
+            (folder/'run.log').write_text(
+                '[queue_left_1]: PICK LIFT PLAN: scale=0.030 duration=7.811 sim s\n'
+                '[queue_right_0]: PICK LIFT PLAN: scale=0.030 duration=3.110 sim s\n'
+                '[queue_right_0]: PRISM RIGHT PICK HOLD PASSED: width=60 mm lift=39.980 mm hold=0.6 sim s max_drift=0.525 mm max_angle=0.001 deg\n'
+                '[queue_left_1]: PRISM PICK HOLD PASSED: rise=39.997 mm hold=0.6 sim s max_drift=0.522 mm max_angle=0.000 deg\n')
+            with patch('builtins.print') as output:
+                lifts = profile['summarize'](folder)['pick_lifts']
+            self.assertIn('Ortak kaldırma #2 — 7.811 sim s', str(output.call_args_list))
+            self.assertEqual(lifts['right_0']['max_drift_mm'], .525)
+            self.assertEqual(lifts['left_1']['rise_mm'], 39.997)
+            verify = profile['fast_lifts_verified']
+            self.assertFalse(verify(lifts, 2))
+            lifts.update(left_0=lifts['left_1'].copy(), right_1=lifts['right_0'].copy())
+            self.assertTrue(verify(lifts, 2))
+            lifts['left_0']['scale'] = .020
+            self.assertFalse(verify(lifts, 2))
+            lifts['left_0'] = dict(scale=.030)
+            self.assertFalse(verify(lifts, 2))
+
+    def test_empty_retreats_match_next_alignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n1,PAIRED START: segment=7 duration=8.898 sim s\n')
+            (folder/'run.log').write_text(
+                '[queue_left_0]: EMPTY RETREAT PLAN: scale=0.060 duration=3.100 sim s\n'
+                '[queue_left_1]: TABLE ALIGN PLAN: scale=0.060 duration=8.898 sim s\n'
+                '[queue_right_0]: EMPTY RETREAT PLAN: scale=0.045 duration=4.900 sim s\n')
+            with patch('builtins.print') as output:
+                result = profile['summarize'](folder)
+            plans = result['empty_retreats']
+            self.assertEqual(plans['right_0']['planned_sim_s'], 4.9)
+            self.assertIn('sonraki hizalama 8.90 sim s, ortak #7 8.90 sim s', str(output.call_args_list))
+            self.assertTrue(profile['fast_retreats_verified'](plans, 1))
+            self.assertFalse(profile['fast_retreats_verified'](plans, 2))
+            plans['left_0']['scale'] = .04
+            self.assertFalse(profile['fast_retreats_verified'](plans, 1))
+
+    def test_shelf_exit_matches_left_hold_and_paired_segment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded', trio=True)))
+            (folder/'events.csv').write_text(
+                'monotonic_s,event\n1,PAIRED START: segment=3 duration=7.997 sim s\n'
+                '2,PAIRED START: segment=11 duration=4.551 sim s\n')
+            (folder/'run.log').write_text(
+                '[queue_left_1]: SHELF EXIT PLAN: scale=0.040 duration=3.111 sim s\n'
+                '[queue_left_2]: SHELF EXIT PLAN: scale=0.040 duration=3.900 sim s\n'
+                '[queue_left_1]: PRISM RETREAT HOLD PASSED: exit=119.986 mm max_drift=0.552 mm\n')
+            with patch('builtins.print') as output:
+                result = profile['summarize'](folder)
+            self.assertEqual(result['shelf_exits']['1'], dict(scale=.04, planned_sim_s=3.111, max_drift_mm=.552))
+            self.assertNotIn('max_drift_mm', result['shelf_exits']['2'])
+            self.assertIn('sol plan 3.11 sim s, ortak #3 8.00 sim s', str(output.call_args_list))
+            self.assertIn('sol plan 3.90 sim s, ortak #11 4.55 sim s', str(output.call_args_list))
+
+    def test_grasp_entry_plans_are_separate_from_joint_duration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n1,PAIRED START: segment=1 duration=5.000 sim s\n')
+            (folder/'run.log').write_text(
+                '[queue_left_1]: GRASP ENTRY PLAN: scale=0.045 duration=3.111 sim s\n'
+                '[queue_right_0]: GRASP ENTRY PLAN: scale=0.045 duration=4.900 sim s\n')
+            result = profile['summarize'](folder)
+            self.assertEqual(result['grasp_entries']['left_1'], dict(scale=.045, planned_sim_s=3.111))
+            self.assertEqual(result['grasp_entries']['right_0']['planned_sim_s'], 4.9)
+            self.assertEqual(result['paired_durations_sim_s']['1'], 5.)
+
     def test_alignment_plan_is_separate_from_paired_execution(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

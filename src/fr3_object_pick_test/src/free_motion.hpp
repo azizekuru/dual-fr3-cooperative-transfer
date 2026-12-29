@@ -34,6 +34,16 @@ struct CarryLimits {
   }
 };
 
+inline double pickLiftScale(const rclcpp::Node::SharedPtr & node) {
+  return node->has_parameter("faster_pick_lift") &&
+    node->get_parameter("faster_pick_lift").as_bool() ? .030 : .020;
+}
+
+inline double graspEntryScale(const rclcpp::Node::SharedPtr & node) {
+  return node->has_parameter("faster_grasp_entry") &&
+    node->get_parameter("faster_grasp_entry").as_bool() ? .045 : .030;
+}
+
 inline bool speedStage1(const rclcpp::Node::SharedPtr & node) {
   if(!node->has_parameter("speed_stage1"))
     node->declare_parameter("speed_stage1",false);
