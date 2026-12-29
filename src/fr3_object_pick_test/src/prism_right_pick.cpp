@@ -117,8 +117,10 @@ class RightPick {
   double shelf_transit_scale_=.03;
   double entry_scale_=.03;
   double lift_scale_=.02;
+  bool compact_routes_=false;
   double retreat_scale_=.03;
   bool reduce_shelf_timing_points_=false;
+  bool reduce_wrist_timing_=false;
   using ShelfRoute=std::array<std::optional<moveit_msgs::msg::RobotTrajectory>,6>;
   bool searchMode() const {return stage_=="shelf_search" || stage_=="shelf_entry" || stage_=="shelf_place";}
   std::unique_ptr<fc::ContactMonitor> shelf_contacts_;
@@ -223,17 +225,21 @@ class RightPick {
     }
   }
   // The full fine path has already been checked. Only reduce the timing input,
-  // and reject any result that leaves the original straight corridor.
+  // and reject any result that leaves the original Cartesian path.
   bool tryShelfTiming(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,
-                      const robot_trajectory::RobotTrajectory & raw,robot_trajectory::RobotTrajectory & t) {
+                      const robot_trajectory::RobotTrajectory & raw,robot_trajectory::RobotTrajectory & t,
+                      bool wrist) {
     if(raw.getWayPointCount()<9) return false;
     const Eigen::Vector3d start=raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).translation();
     const Eigen::Vector3d direction=fc::point(target)-start;
     const Eigen::Quaterniond orientation(raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).rotation());
 
     const auto end_orientation=fc::rotation(target);
-    if(direction.norm()>.30 &&
-        (direct_route_ || orientation.angularDistance(end_orientation)<.0001)) {
+    const double arc=orientation.angularDistance(end_orientation);
+    const bool quarter_turn=raw.getWayPointCount()>=512 && direction.norm()<.01 &&
+      std::abs(arc-M_PI/2)<.003;
+    if(wrist ? quarter_turn : (direction.norm()>.30 && (direct_route_ || arc<.0001))) {
+      const char * label=wrist ? "RIGHT WRIST" : "RIGHT SHELF";
       const auto started=Wall::now();
       robot_trajectory::RobotTrajectory candidate(raw.getRobotModel(),names_.group);
       const size_t last=raw.getWayPointCount()-1;
@@ -256,7 +262,10 @@ class RightPick {
           for(int j=1;j<=samples;++j) {
             a.interpolate(b,double(j)/samples,sample);sample.update();validate(s,sample,names_,true);
             const auto & tcp=sample.getGlobalLinkTransform(names_.tcp);
-            const double ratio=(tcp.translation()-start).dot(direction)/direction.squaredNorm();
+            // A wrist turn can have zero translation. Parameterize by angular
+            // progress and check both translation and the full SLERP orientation.
+            const double ratio=wrist ? orientation.angularDistance(Eigen::Quaterniond(tcp.rotation()))/arc :
+              (tcp.translation()-start).dot(direction)/direction.squaredNorm();
             require(ratio>=previous_ratio-1e-5 && ratio<=1.001 &&
               (tcp.translation()-start-ratio*direction).norm()<.0001 &&
               Eigen::Quaterniond(tcp.rotation()).angularDistance(orientation.slerp(ratio,end_orientation))<.0015,
@@ -269,26 +278,43 @@ class RightPick {
           Eigen::Quaterniond(endpoint.rotation()).angularDistance(fc::rotation(target))<.003,
           "Reduced timing changed the checked endpoint");
         t=std::move(candidate);
-        RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF REDUCED TIMING PASSED: raw=%zu input=%zu wall=%.3f s",
-          raw.getWayPointCount(),timing_points,std::chrono::duration<double>(Wall::now()-started).count());
+        RCLCPP_INFO(n_->get_logger(),"%s REDUCED TIMING PASSED: raw=%zu input=%zu wall=%.3f s",
+          label,raw.getWayPointCount(),timing_points,std::chrono::duration<double>(Wall::now()-started).count());
         return true;
       } catch(const std::exception & error) {
-        RCLCPP_INFO(n_->get_logger(),"RIGHT SHELF REDUCED TIMING FALLBACK: %s",error.what());
+        RCLCPP_INFO(n_->get_logger(),"%s REDUCED TIMING FALLBACK: %s",label,error.what());
       }
     }
     return false;
   }
-  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false) {
+  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false,bool wrist_probe=false) {
     if(searchMode()) {
       auto start=s->getCurrentState();start.zeroVelocities();start.zeroAccelerations();s->setCurrentState(start);
     }
+    prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
     require(motion.checkedFinePath(*s,s->getCurrentState(),target,points,.05,true),"Right prism fine path rejected");
+    profile.fine=prism_test::RouteProfile::Clock::now();
+    for(const auto & p:points) validate(s,*p,motion.names(),carry_path);
+    profile.validated=prism_test::RouteProfile::Clock::now();
     robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);
-    for(const auto & p:points) {validate(s,*p,motion.names(),carry_path);t.addSuffixWayPoint(*p,0);}
-    const robot_trajectory::RobotTrajectory raw(t,true);
-    const bool reduced=reduce_shelf_timing_points_ && straight_transit && carry_path &&
-      tryShelfTiming(motion,s,target,scale,raw,t);
+    robot_trajectory::RobotTrajectory raw(motion.group().getRobotModel(),motion.names().group);
+    // Raw points stay local and read-only. Timing always modifies independent states.
+    if(compact_routes_) {
+      for(const auto & p:points) raw.addSuffixWayPoint(p,0);
+    } else {
+      for(const auto & p:points) t.addSuffixWayPoint(*p,0);
+      raw=robot_trajectory::RobotTrajectory(t,true);
+    }
+    profile.prepared=prism_test::RouteProfile::Clock::now();
+    const bool wrist=reduce_wrist_timing_ && wrist_probe;
+    const bool reduced=carry_path && (wrist || (reduce_shelf_timing_points_ && straight_transit)) &&
+      tryShelfTiming(motion,s,target,scale,raw,t,wrist);
+    if(compact_routes_ && !reduced) {
+      const auto before=prism_test::RouteProfile::Clock::now();
+      t=robot_trajectory::RobotTrajectory(raw,true);
+      profile.prepared+=prism_test::RouteProfile::Clock::now()-before;
+    }
     const bool diagnostic=grasp_entry && prism_test::exerciseEntryRecovery();
     if(diagnostic) RCLCPP_WARN(n_->get_logger(),"ENTRY TIMING TEST: simulating timing failure");
     const bool timed=reduced || (!diagnostic && motion.timeWithRetry(t,scale,true)) ||
@@ -318,6 +344,7 @@ class RightPick {
       carry_limits_.apply(motion,msg,transit,"RIGHT PRISM SHELF CARRY");
       t.setRobotTrajectoryMsg(raw.getFirstWayPoint(),msg);
     }
+    profile.report(n_->get_logger(),points.size(),compact_routes_,reduced);
     return t;
   }
   void verifyWaitingLeftJoints(const moveit::core::RobotState & state) {
@@ -526,7 +553,9 @@ class RightPick {
       const bool transit=leg_index>=1 && leg_index<=4;
       const double scale=transit ? shelf_transit_scale_ : .03;
       const bool straight=leg_index==3 || leg_index==4;
-      auto leg=checked ? std::move(*checked) : path(right_,s,target,scale,true,false,straight,transit);
+      // Only the unsaved standard-route rehearsal has a stationary wrist turn.
+      const bool wrist_probe=!run && !saved && !direct && leg_index==2;
+      auto leg=checked ? std::move(*checked) : path(right_,s,target,scale,true,false,straight,transit,false,wrist_probe);
       if(run) {
         const double plan_wall=std::chrono::duration<double>(Wall::now()-plan_start).count();
         RCLCPP_INFO(n_->get_logger(),"PRISM ENTRY LEG: center=(%.4f,%.4f,%.4f) yaw=%.0f",center.x(),center.y(),center.z(),angle*180/M_PI);
@@ -755,6 +784,7 @@ public:
     if(!n_->has_parameter("faster_shelf_transit")) n_->declare_parameter("faster_shelf_transit",false);
     entry_scale_=prism_test::graspEntryScale(n_);
     lift_scale_=prism_test::pickLiftScale(n_);
+    compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
       retreat_scale_=.045;
     carry_limits_.configure(n_);
@@ -763,6 +793,7 @@ public:
     RCLCPP_INFO(n_->get_logger(),"SHELF TRANSIT: scale=%.3f lift=0.030 insertion=0.030",shelf_transit_scale_);
     if(!n_->has_parameter("reduce_shelf_timing_points")) n_->declare_parameter("reduce_shelf_timing_points",false);
     reduce_shelf_timing_points_=n_->get_parameter("reduce_shelf_timing_points").as_bool();
+    reduce_wrist_timing_=n_->has_parameter("reduce_wrist_timing") && n_->get_parameter("reduce_wrist_timing").as_bool();
     if(!n->has_parameter("object_shape")) n->declare_parameter("object_shape",std::string("cuboid"));
     const auto shape=n->get_parameter("object_shape").as_string();
     const auto dims=n->get_parameter("object_dimensions").as_double_array();

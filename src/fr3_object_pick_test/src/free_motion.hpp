@@ -1,9 +1,22 @@
 #pragma once
+#include <chrono>
 
 #include <moveit/move_group_interface/move_group_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 namespace prism_test {
+// Each instance covers one local path computation. Both actors can run concurrently.
+struct RouteProfile {
+  using Clock=std::chrono::steady_clock;
+  Clock::time_point begin=Clock::now(), fine=begin, validated=begin, prepared=begin;
+  void report(const rclcpp::Logger & logger,size_t points,bool compact,bool reduced) const {
+    const auto elapsed=[](auto a,auto b){return std::chrono::duration<double>(b-a).count();};
+    RCLCPP_INFO(logger,"ROUTE PROFILE: points=%zu compact=%d reduced=%d fine=%.6f validate=%.6f buffers=%.6f timing_checks=%.6f",
+      points,int(compact),int(reduced),elapsed(begin,fine),elapsed(fine,validated),
+      elapsed(validated,prepared),elapsed(prepared,Clock::now()));
+  }
+};
+
 struct CarryLimits {
   bool faster=false;
   bool stage2=false, stage3=false, scale10=false;

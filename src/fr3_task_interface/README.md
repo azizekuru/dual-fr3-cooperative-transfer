@@ -562,7 +562,78 @@ sahnesi kontrolleri korunur. Eksik geri bildirim izin vermez.
 Raporun masa izni bekleme toplamı, servis başlangıcı dahil sol kolun
 hazır bildiriminden izni kabul etmesine kadar geçen süredir.
 İzin sonrası rota kontrolü ayrıca ölçülür. Karşılaştırma için yalnızca
-`--adaptive-gate` seçeneğini kaldırın.
+`--adaptive-gate` seçeneğini kaldırın (ön hazırlık da kapalı olmalı).
+
+### Masaya uzun taşımalarda zamanlama seçimi
+
+`profile_pair.py --adaptive-cross-timing` yalnız sol kolun masaya doğru
+30 cm'den uzun taşımasında azaltılmış zamanlama denemesine izin veren
+yükseklik farkını 0,1 mm altından 1 mm dahil aralığına genişletir. Açısal
+fark yine 0,0001 radyandan küçük olmalıdır. Hedef konum, üç boyutlu yol
+toleransı, hız sınırları ve çarpışma kontrolleri değişmez. Azaltılmış aday
+reddedilirse hesap tüm noktalarla yeniden yapılır.
+
+`summary.json` içindeki `table_crossings` her gerçek taşımanın başlangıç
+ve hedef tutucu yüksekliği farkını, açı farkını ve planlama süresini kaydeder.
+`standard` eski koşullarla, `adaptive` yeni aralıkla kabul edilmiş zamanlamadır.
+`full` denemenin atlandığını, `fallback` adayın reddedildiğini gösterir.
+Karşılaştırma için yalnızca `--adaptive-cross-timing` seçeneğini kaldırın.
+
+### Sağ bilek dönüşünün ön kontrolü
+
+`profile_pair.py --reduce-wrist-timing` standart raf rotasının ön kontrolünde
+yaklaşık 90 derecelik dönüşler için TOTG'ye her sekizinci noktayı ve son
+noktayı verir. En az 512 nokta ve 10 mm'den kısa tutucu yer değiştirmesi
+gerekir. Açısal ilerleme kullanıldığı için sabit konumdaki dönüş de
+denetlenebilir. Tam yol kontrol edilir. Adayın ara örnekleri, yönelimi,
+konumu veya son pozu kontrolden geçmezse tam zamanlama yeniden hesaplanır.
+Hareket komutları ve doğrudan raf rotası bu seçeneği kullanmaz.
+
+`summary.json` içindeki `wrist_attempts` her ön kontrol denemesini gösterir.
+Bir görevde birden çok aday denenebilir. 0/0 sonucu uygun dönüşün
+ölçülmediği anlamına gelir. Performansı karşılaştırırken diğer seçenekleri
+sabit tutun ve sağ kolun zamanlama ve son kontrol süresine bakın.
+
+### Masa hizalamasında zamanlama girdisi
+
+`profile_pair.py --reduce-align-timing` sol kolun masa hizalamasında en az
+512 noktalı ve 10 mm'den uzun yollar için TOTG'ye her sekizinci noktayı ve
+son noktayı verir. İlk yolun tüm noktaları kontrol edilir. Yeni zamanlamada
+ara örneklerin konumu ve yönelimi, eklem payları, çarpışma durumu, son poz
+ve tutucu hız sınırları denetlenir. Aday reddedilirse tam yol kullanılır.
+Sağ kol ve indirme hareketleri bu seçeneğin kapsamı dışındadır.
+
+`summary.json` içindeki `alignment_attempts` kayıtlarında `execution` gerçek
+hareketin planını ön kontrolden, `reduced` azaltılmış girdiyi tam hesaba
+dönüşten ayırır. Üçlü deneyde uygulama için üç kayıt beklenir. Süreleri
+karşılaştırırken diğer seçenekleri sabit tutun.
+
+### Rota noktalarının bellekte hazırlanması
+
+`profile_pair.py --compact-routes` aynı yol hesabında üretilen noktaları ham
+rota için kullanır. Zamanlama bağımsız kopyalarla yapılır. Azaltılmış
+zamanlama başarılıysa tüm noktaların ikinci bir kopyası oluşturulmaz.
+Görevler veya sahneler arasında yol paylaşılmaz. Kontroller, örnekleme
+aralığı ve hız ayarları değişmez.
+
+`summary.json` içindeki `route_profiles` her kol ve görev için tamamlanan
+yol hesaplarını, ön kontroller dahil, ayrı ayrı toplar. Yol hesabı ters
+kinematiği ve ilk çarpışma kontrollerini de kapsar. İki kol eşzamanlı
+çalışabildiğinden bu süreleri birbirine veya rota kontrol sürelerine eklemeyin.
+Karşılaştırma için aynı komutu yalnızca `--compact-routes` olmadan tekrarlayın.
+
+### Bırakma izni sürecini önceden başlatma
+
+Sabit kuyrukta `--verify fast --adaptive-gate --prewarm-release-gate`
+ile yaklaşma kontrolü başarılı olduktan sonra bırakma kontrolünün ROS
+bağlantıları hazırlanır. Sağ kol süreci başarıyla sonlanınca koordinatör
+o görevin beklenen sahnesini tek seferde yayımlar. Kontrol süreci ancak
+bundan sonra nesne ve eklem verilerini toplamaya başlar. Oturum veya görev
+uyuşmazlığında izin verilmez. Hareket hızları ve kontrol süreleri değişmez.
+
+Üçlü koşuda iki `PREWARMED RELEASE GATE` ve dört `ADAPTIVE GATE WINDOW`
+kaydı beklenir. Bırakma beklemesini karşılaştırmak için yalnızca
+`--prewarm-release-gate` seçeneğini kaldırın.
 
 ### Sade Gazebo görünümü
 

@@ -27,6 +27,84 @@ class ProfilePairTest(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentError):
             parser.parse_args(['--faster-table-align', '--table-align-060'])
 
+    def test_crossing_mode_and_timing_are_matched_by_task(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n')
+            (folder/'run.log').write_text(
+                '[queue_left_0]: TABLE CROSS TIMING: adaptive=1 mode=adaptive dz_mm=-0.123456 angle_rad=0.00000001 distance_m=0.626500 points=6265\n'
+                '[queue_left_1]: TABLE CROSS TIMING: adaptive=1 mode=full dz_mm=1.020000 angle_rad=0.00000000 distance_m=0.400000 points=4001\n'
+                '[queue_left_1]: LEFT TABLE CARRY PLAN TIMING: wall=8.482 s\n'
+                '[queue_left_0]: LEFT TABLE CARRY PLAN TIMING: wall=1.825 s\n')
+            rows = profile['summarize'](folder)['table_crossings']
+            self.assertTrue(rows['0']['enabled'])
+            self.assertEqual(rows['0']['dz_mm'], -.123456)
+            self.assertEqual(rows['0']['mode'], 'adaptive')
+            self.assertEqual(rows['0']['wall_s'], 1.825)
+            self.assertEqual(rows['1']['mode'], 'full')
+            self.assertEqual(rows['1']['wall_s'], 8.482)
+
+    def test_wrist_preflight_is_separate_from_shelf_transit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded', reduce_wrist_timing=True)))
+            (folder/'events.csv').write_text('monotonic_s,event\n')
+            (folder/'run.log').write_text(
+                '[queue_right_0]: RIGHT WRIST REDUCED TIMING PASSED: raw=4489 input=562 wall=0.401 s\n'
+                '[queue_right_0]: RIGHT SHELF REDUCED TIMING PASSED: raw=5319 input=666 wall=0.410 s\n'
+                '[queue_right_1]: RIGHT WRIST REDUCED TIMING FALLBACK: path rejected\n')
+            with patch('builtins.print') as output:
+                result = profile['summarize'](folder)
+            self.assertEqual(result['wrist_attempts'], [
+                dict(task=0, reduced=True, raw=4489, timing_points=562, wall_s=.401),
+                dict(task=1, reduced=False, reason='path rejected')])
+            self.assertIn('azaltılmış giriş 1/2, tam hesaba dönüş 1', str(output.call_args_list))
+
+    def test_alignment_timing_distinguishes_preflight_and_full_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n')
+            (folder/'run.log').write_text(
+                '[queue_left_0]: LEFT ALIGN REDUCED TIMING PASSED: execution=0 raw=4489 input=562 wall=0.4 s\n'
+                '[queue_left_0]: LEFT ALIGN REDUCED TIMING FALLBACK: execution=1 reason=path\n'
+                '[queue_left_1]: LEFT TABLE REDUCED TIMING PASSED: execution=1 raw=4316 input=541 wall=0.3 s\n'
+                '[queue_left_1]: LEFT ALIGN REDUCED TIMING PASSED: execution=1 raw=4489 input=562 wall=0.4 s\n')
+            with patch('builtins.print') as output:
+                result = profile['summarize'](folder)
+            self.assertEqual(result['alignment_attempts'], [
+                dict(task=0, execution=False, reduced=True),
+                dict(task=0, execution=True, reduced=False),
+                dict(task=1, execution=True, reduced=True)])
+            self.assertIn('azaltılmış giriş 1/2', str(output.call_args_list))
+            self.assertIn('tam hesaba dönüş 1', str(output.call_args_list))
+
+    def test_route_buffers_by_actor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n')
+            row = ('[queue_left_0]: ROUTE PROFILE: points=640 compact=1 reduced=1 '
+                   'fine=0.300000 validate=0.100000 buffers=0.010000 timing_checks=0.020000\n')
+            (folder/'run.log').write_text(row + row.replace('reduced=1','reduced=0') +
+                                          row.replace('left','right') + row.replace('left','park'))
+            profiles = profile['summarize'](folder)['route_profiles']
+            self.assertEqual(set(profiles), {'left_0','right_0'})
+            self.assertEqual(profiles['left_0']['points'], 1280)
+            self.assertEqual(profiles['left_0']['reduced'], 1)
+            self.assertAlmostEqual(profiles['left_0']['buffers_s'], .02)
+            self.assertAlmostEqual(profiles['right_0']['fine_s'], .3)
+            verify = profile['compact_routes_verified']
+            self.assertTrue(verify(profiles, 1))
+            self.assertFalse(verify(profiles, 2))
+            (folder/'run.log').write_text(row + row.replace('left','right') + row.replace('compact=1','compact=0'))
+            self.assertFalse(verify(profile['summarize'](folder)['route_profiles'], 1))
+
     def test_lift_measurements_follow_actors_across_overlapping_tasks(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

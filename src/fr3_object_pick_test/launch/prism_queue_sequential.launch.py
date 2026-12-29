@@ -66,6 +66,9 @@ def setup(context):
     early = LaunchConfiguration('early_table').perform(context) == 'true'
     adaptive_gate = (early and verify_mode == 'fast' and
                      os.environ.get('FR3_PROFILE_ADAPTIVE_GATE') == '1')
+    prewarm_gate = (adaptive_gate and overlap and not live and not occupied_table_probe
+                    and not clear_occupied_table and os.environ.get('FR3_PROFILE_PREWARM_GATE') == '1')
+    waiting_gates = set()
     if paired_direct and not (pipeline and (direct_cube or direct_cylinder or direct_prism)):
         raise ValueError('Paired direct approach requires pipeline and a direct shape option')
     if early and not pipeline:
@@ -223,6 +226,7 @@ def setup(context):
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
                             'faster_grasp_entry': os.environ.get('FR3_PROFILE_ENTRY') == '1',
                             'faster_pick_lift': os.environ.get('FR3_PROFILE_PICK_LIFT') == '1',
+                            'compact_route_buffers': os.environ.get('FR3_PROFILE_COMPACT_ROUTES') == '1',
                             'faster_empty_retreat': os.environ.get('FR3_PROFILE_EMPTY_RETREAT') == '1',
                             'speed_stage1': speed_stage1, 'faster_carry': faster_carry,
                             'carry_stage2': carry_stage2, 'carry_stage3': carry_stage3,
@@ -251,6 +255,8 @@ def setup(context):
         left_nodes.append(Node(package='fr3_object_pick_test',executable='prism_pick_test',name=f'queue_left_{index}',output='screen',
             parameters=params+[{'source_center':center,'support_z':surface,'stage':'table_place','force_timing_fallback':False,
                                 'reduce_table_timing_points':reduce_table_timing_points,
+                                'reduce_alignment_timing':os.environ.get('FR3_PROFILE_ALIGN_TIMING') == '1',
+                                'adaptive_across_timing':os.environ.get('FR3_PROFILE_ACROSS_TIMING') == '1',
                                 'pause_before_table':staged_left or paired_left,'defer_table_plan':defer_table_plan or paired_left,
                                 'queue_motion_action':paired_action if paired_left else '',
                                 'early_table':early and paired_left,
@@ -272,6 +278,7 @@ def setup(context):
                                 'early_table':early and paired_right,
                                 'faster_shelf_transit':faster_transit,
                                 'reduce_shelf_timing_points':reduce_timing,
+                                'reduce_wrist_timing':os.environ.get('FR3_PROFILE_WRIST_TIMING') == '1',
                                 'reuse_checked_shelf_route':reuse_shelf_route}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
             parameters=params+[{'right_stage':'pick'}]))
@@ -326,9 +333,15 @@ def setup(context):
         status['tasks'].append({key:task[key] for key in ('id','object_id','object_profile','source','target')})
         status.update(task_count=len(tasks), request_id=request['id'], request_error=None)
         return actor_handlers(index)+begin(index)
-    def start_gate(index, clearance_object=None, approach=False):
+    def start_gate(index, clearance_object=None, approach=False, prewarm=False):
         suffix = 'approach' if approach else ('check' if clearance_object else 'permit')
         manifest = folder/f'table_gate_{index}_{suffix}.json'
+        if prewarm:
+            # Only after_right publishes this task's final scene, after a successful exit.
+            if manifest.exists() or index in waiting_gates:
+                raise RuntimeError('Duplicate release gate')
+            waiting_gates.add(index)
+            return launch_gate(index,suffix,manifest,after_table_gate,['--await-service',gate_services[index]])
         extra = {}
         if approach:
             previous = tasks[index-1]
@@ -342,16 +355,24 @@ def setup(context):
             'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
             'adaptive_gate':adaptive_gate and not clearance_object and index > 0,
             'clearance_object':clearance_object,'pipeline_stop':staging.get(index),**extra})
-        gate = Node(package='fr3_object_pick_test',executable='left_table_gate.py',name=f'queue_table_gate_{index}_{suffix}',
-            output='screen',arguments=['--manifest',str(manifest)],parameters=[{'use_sim_time':True}])
+        if suffix == 'permit' and index in waiting_gates:
+            waiting_gates.remove(index)
+            return []
         callback = after_approach if approach else (after_clearance_check if clearance_object else after_table_gate)
+        return launch_gate(index,suffix,manifest,callback,[])
+    def launch_gate(index,suffix,manifest,callback,extra_args):
+        gate = Node(package='fr3_object_pick_test',executable='left_table_gate.py',name=f'queue_table_gate_{index}_{suffix}',
+            output='screen',arguments=['--manifest',str(manifest)]+extra_args,parameters=[{'use_sim_time':True}])
         return [RegisterEventHandler(OnProcessExit(target_action=gate,on_exit=lambda event,ctx:callback(index,event,ctx))),gate]
     def after_approach(index,event,context):
         if context.is_shutdown:return []
         status['stage_events'].append({'stage':'table_approach','task':index,'exit_code':event.returncode})
         if event.returncode != 0:return fail(f'Table approach denied for task {index+1}')
         persist()
-        return [LogInfo(msg=f'TABLE APPROACH VERIFIED: task {index+1}; release still blocked')]
+        actions = [LogInfo(msg=f'TABLE APPROACH VERIFIED: task {index+1}; release still blocked')]
+        if prewarm_gate and index not in gate_passed and not (folder/f'table_gate_{index}_permit.json').exists():
+            actions += start_gate(index,prewarm=True)
+        return actions
     def after_clearance_check(index,event,context):
         if context.is_shutdown:
             return []

@@ -4,7 +4,24 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'launch'))
-from table_gate_policy import validate_gate, gate_window_ready
+from table_gate_policy import validate_gate, gate_window_ready, check_release_manifest
+
+
+class ReleaseManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.service = '/prism_queue/session_abc/task_1/continue_to_table'
+        self.record = dict(service=self.service, adaptive_gate=True, above_pedestal=[0,0,.72])
+
+    def test_matching_release(self):
+        check_release_manifest(self.record, self.service)
+
+    def test_reject_other_task_session_and_gate_types(self):
+        for override in (dict(service=self.service.replace('task_1','task_2')),
+                         dict(service=self.service.replace('abc','xyz')),
+                         dict(service=self.service+'/approach'), dict(adaptive_gate=False),
+                         dict(above_pedestal=None), dict(clearance_object='cube'), dict(right_held='cube')):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                check_release_manifest({**self.record, **override}, self.service)
 
 
 class GateWindowTests(unittest.TestCase):

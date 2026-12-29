@@ -19,6 +19,7 @@
 #include "fr3_cooperative_control/controllers.hpp"
 #include "checked_timing.hpp"
 #include "free_motion.hpp"
+#include "table_timing_policy.hpp"
 #include "verification_windows.hpp"
 #include "prism_grasp_geometry.hpp"
 #include "table_gate_latch.hpp"
@@ -112,6 +113,8 @@ class Test {
   bool source_cleared_=false;
   std::string stage_;
   bool reduce_table_timing_points_=false;
+  bool reduce_alignment_timing_=false;
+  bool adaptive_across_timing_=false;
   bool pause_before_table_=false;
   bool defer_table_plan_=false;
   bool pipeline_=false,staged_=false;
@@ -123,6 +126,7 @@ class Test {
   double alignment_scale_=.03;
   double entry_scale_=.03;
   double lift_scale_=.02;
+  bool compact_routes_=false;
   double retreat_scale_=.04;
   double shelf_exit_scale_=.03;
   Eigen::Vector3d table_center_,table_size_,carry_target_;
@@ -245,10 +249,12 @@ class Test {
   }
   robot_trajectory::RobotTrajectory path(const Scene & s,const Pose & end,double scale,
     bool execution=false,HeldPath kind=HeldPath::vertical_lift,double * minimum_margin=nullptr,
-    bool grasp_entry=false) {
+    bool grasp_entry=false,bool across=false) {
+    prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
     require(motion_.checkedFinePath(*s,s->getCurrentState(),end,points,.05,true),
       "Prism collision-checked fine path rejected");
+    profile.fine=prism_test::RouteProfile::Clock::now();
     // The shelf link contains the supporting board as well as the rack. While
     // tolerating that initial touching pair, separately bound the complete prism
     // inside its original unobstructed vertical column and below the next board.
@@ -281,17 +287,43 @@ class Test {
       }
     };
     for(const auto & state:points) validate(*state);
+    profile.validated=prism_test::RouteProfile::Clock::now();
     robot_trajectory::RobotTrajectory t(motion_.group().getRobotModel(),names_.group);
-    for(const auto & p:points) t.addSuffixWayPoint(*p,0);
-    const robot_trajectory::RobotTrajectory raw(t,true);
+    robot_trajectory::RobotTrajectory raw(motion_.group().getRobotModel(),names_.group);
+    // Raw points stay local and read-only. Timing always modifies independent states.
+    if(compact_routes_) {
+      for(const auto & p:points) raw.addSuffixWayPoint(p,0);
+    } else {
+      for(const auto & p:points) t.addSuffixWayPoint(*p,0);
+      raw=robot_trajectory::RobotTrajectory(t,true);
+    }
+    profile.prepared=prism_test::RouteProfile::Clock::now();
     const bool forced=execution && n_->get_parameter("force_timing_fallback").as_bool();
     const Eigen::Vector3d start=raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).translation();
     const Eigen::Vector3d direction=fc::point(end)-start;
     const Eigen::Quaterniond orientation(raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).rotation());
+    const auto finish=[&](robot_trajectory::RobotTrajectory & timed) {
+      for(size_t i=0;i<timed.getWayPointCount();++i) validate(timed.getWayPoint(i));
+      const auto & endpoint=timed.getLastWayPoint().getGlobalLinkTransform(names_.tcp);
+      require((endpoint.translation()-fc::point(end)).norm()<.00005 &&
+        Eigen::Quaterniond(endpoint.rotation()).angularDistance(fc::rotation(end))<.003,
+        "Timed prism endpoint diverged");
+      if(kind==HeldPath::table_carry || kind==HeldPath::table_alignment) {
+        moveit_msgs::msg::RobotTrajectory msg;timed.getRobotTrajectoryMsg(msg);
+        // Alignment always retains the fine TCP limits, independently of joint scaling.
+        carry_limits_.apply(motion_,msg,kind==HeldPath::table_carry && scale>.03,"PRISM TABLE CARRY");
+        timed.setRobotTrajectoryMsg(raw.getFirstWayPoint(),msg);
+      }
+    };
     bool reduced=false;
-    if(reduce_table_timing_points_ && !forced && kind==HeldPath::table_carry &&
-        direction.norm()>.30 && std::abs(direction.z())<.0001 &&
-        orientation.angularDistance(fc::rotation(end))<.0001) {
+    const bool alignment=reduce_alignment_timing_ && kind==HeldPath::table_alignment &&
+      direction.norm()>.01 && raw.getWayPointCount()>=512;
+    const double angle=orientation.angularDistance(fc::rotation(end));
+    const bool straight=reduce_table_timing_points_ && kind==HeldPath::table_carry &&
+      prism_test::reduceTableTiming(direction.norm(),direction.z(),angle,across && adaptive_across_timing_);
+    if(!forced && (straight || alignment)) {
+      const char * label=alignment ? "LEFT ALIGN" : "LEFT TABLE";
+      const auto end_orientation=fc::rotation(end);
       const auto started=Wall::now();
       robot_trajectory::RobotTrajectory candidate(raw.getRobotModel(),names_.group);
       const size_t last=raw.getWayPointCount()-1;
@@ -315,9 +347,10 @@ class Test {
             a.interpolate(b,double(j)/samples,sample);sample.update();validate(sample);
             const auto & tcp=sample.getGlobalLinkTransform(names_.tcp);
             const double ratio=(tcp.translation()-start).dot(direction)/direction.squaredNorm();
+            const auto expected=alignment ? orientation.slerp(ratio,end_orientation) : orientation;
             require(ratio>=previous_ratio-1e-5 && ratio<=1.001 &&
               (tcp.translation()-start-ratio*direction).norm()<.0001 &&
-              Eigen::Quaterniond(tcp.rotation()).angularDistance(orientation)<.0015,
+              Eigen::Quaterniond(tcp.rotation()).angularDistance(expected)<.0015,
               "Reduced timing left the checked Cartesian path");
             previous_ratio=ratio;
           }
@@ -326,12 +359,18 @@ class Test {
         require((endpoint.translation()-fc::point(end)).norm()<.00005 &&
           Eigen::Quaterniond(endpoint.rotation()).angularDistance(fc::rotation(end))<.003,
           "Reduced timing changed the checked endpoint");
+        if(alignment || (across && adaptive_across_timing_)) finish(candidate);
         t=std::move(candidate);reduced=true;
-        RCLCPP_INFO(n_->get_logger(),"LEFT TABLE REDUCED TIMING PASSED: execution=%d raw=%zu input=%zu wall=%.3f s",
-          execution,raw.getWayPointCount(),timing_points,std::chrono::duration<double>(Wall::now()-started).count());
+        RCLCPP_INFO(n_->get_logger(),"%s REDUCED TIMING PASSED: execution=%d raw=%zu input=%zu wall=%.3f s",
+          label,execution,raw.getWayPointCount(),timing_points,std::chrono::duration<double>(Wall::now()-started).count());
       } catch(const std::exception & error) {
-        RCLCPP_INFO(n_->get_logger(),"LEFT TABLE REDUCED TIMING FALLBACK: %s",error.what());
+        RCLCPP_INFO(n_->get_logger(),"%s REDUCED TIMING FALLBACK: execution=%d reason=%s",label,execution,error.what());
       }
+    }
+    if(compact_routes_ && !reduced) {
+      const auto before=prism_test::RouteProfile::Clock::now();
+      t=robot_trajectory::RobotTrajectory(raw,true);
+      profile.prepared+=prism_test::RouteProfile::Clock::now()-before;
     }
     const bool diagnostic=grasp_entry && prism_test::exerciseEntryRecovery();
     if(diagnostic) RCLCPP_WARN(n_->get_logger(),"ENTRY TIMING TEST: simulating timing failure");
@@ -345,17 +384,14 @@ class Test {
       t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
       RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
     }
-    for(size_t i=0;i<t.getWayPointCount();++i) validate(t.getWayPoint(i));
-    const auto & endpoint=t.getLastWayPoint().getGlobalLinkTransform(names_.tcp);
-    require((endpoint.translation()-fc::point(end)).norm()<.00005 &&
-      Eigen::Quaterniond(endpoint.rotation()).angularDistance(fc::rotation(end))<.003,
-      "Timed prism endpoint diverged");
-    if(kind==HeldPath::table_carry || kind==HeldPath::table_alignment) {
-      moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);
-      // Alignment always retains the fine TCP limits, independently of joint scaling.
-      carry_limits_.apply(motion_,msg,kind==HeldPath::table_carry && scale>.03,"PRISM TABLE CARRY");
-      t.setRobotTrajectoryMsg(raw.getFirstWayPoint(),msg);
+    if(!(reduced && (alignment || (across && adaptive_across_timing_)))) finish(t);
+    if(across && execution) {
+      const char * mode=forced ? "forced" : !straight ? "full" : !reduced ? "fallback" :
+        std::abs(direction.z())<.0001 ? "standard" : "adaptive";
+      RCLCPP_INFO(n_->get_logger(),"TABLE CROSS TIMING: adaptive=%d mode=%s dz_mm=%.6f angle_rad=%.8f distance_m=%.6f points=%zu",
+        int(adaptive_across_timing_),mode,direction.z()*1000,angle,direction.norm(),raw.getWayPointCount());
     }
+    profile.report(n_->get_logger(),points.size(),compact_routes_,reduced);
     return t;
   }
   void monitor() {
@@ -493,7 +529,7 @@ class Test {
       auto approach=path(carry,boxTarget(carry->getCurrentState(),stop_),carry_limits_.transitScale(),false,HeldPath::table_carry,&margin);
       carry->setCurrentState(approach.getLastWayPoint());
     }
-    auto across=path(carry,boxTarget(carry->getCurrentState(),carry_target_),carry_limits_.transitScale(),false,HeldPath::table_carry,&margin);
+    auto across=path(carry,boxTarget(carry->getCurrentState(),carry_target_),carry_limits_.transitScale(),false,HeldPath::table_carry,&margin,false,/*across=*/true);
     if(check_placement) {
       carry->setCurrentState(across.getLastWayPoint());
       bool qualified=false;
@@ -599,6 +635,10 @@ public:
     stage_=n->get_parameter("stage").as_string();
     if(!n->has_parameter("reduce_table_timing_points")) n->declare_parameter("reduce_table_timing_points",false);
     reduce_table_timing_points_=n->get_parameter("reduce_table_timing_points").as_bool();
+    adaptive_across_timing_=n->has_parameter("adaptive_across_timing") &&
+      n->get_parameter("adaptive_across_timing").as_bool();
+    reduce_alignment_timing_=n->has_parameter("reduce_alignment_timing") &&
+      n->get_parameter("reduce_alignment_timing").as_bool();
     if(!n->has_parameter("pause_before_table")) n->declare_parameter("pause_before_table",false);
     if(!n->has_parameter("defer_table_plan")) n->declare_parameter("defer_table_plan",false);
     if(!n->has_parameter("table_wait_seconds")) n->declare_parameter("table_wait_seconds",60);
@@ -656,6 +696,7 @@ public:
     motion_.connect();auto & g=motion_.group();g.setEndEffectorLink(names_.tcp);g.setPoseReferenceFrame("world");
     entry_scale_=prism_test::graspEntryScale(n_);
     lift_scale_=prism_test::pickLiftScale(n_);
+    compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
       retreat_scale_=.06;
     if(n_->has_parameter("faster_shelf_exit") && n_->get_parameter("faster_shelf_exit").as_bool())
@@ -909,7 +950,7 @@ public:
     auto carry_scene=scene();Pose arrival=boxTarget(carry_scene->getCurrentState(),carry_target_);
     RCLCPP_INFO(n_->get_logger(),"PRISM TABLE CARRY START: desired center=(%.4f, %.4f, %.4f)",carry_target_.x(),carry_target_.y(),carry_target_.z());
     const auto table_plan_start=Wall::now();
-    auto across=path(carry_scene,arrival,carry_limits_.transitScale(),true,HeldPath::table_carry);
+    auto across=path(carry_scene,arrival,carry_limits_.transitScale(),true,HeldPath::table_carry,nullptr,false,/*across=*/true);
     RCLCPP_INFO(n_->get_logger(),"LEFT TABLE CARRY PLAN TIMING: wall=%.3f s",
       std::chrono::duration<double>(Wall::now()-table_plan_start).count());
     execute(across,true,early_table_);motion_.waitAt(&arrival,.001,.003);hold();

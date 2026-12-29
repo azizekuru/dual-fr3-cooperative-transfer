@@ -114,6 +114,11 @@ def fast_lifts_verified(lifts, count):
     return True
 
 
+def compact_routes_verified(profiles, count):
+    return all(profiles.get(f'{arm}_{i}', {}).get('compact') is True
+               for arm in ('left', 'right') for i in range(count))
+
+
 def summarize(folder):
     """Keep overlapping stage timers separate from the motion time partition."""
     stats = json.loads((folder/'profile.json').read_text())
@@ -165,13 +170,51 @@ def summarize(folder):
     log = folder / 'run.log'
     transitions = []
     alignments = {}
+    alignment_attempts = []
+    crossings = {}
+    wrist_attempts = []
     entries = {}
     exits = {}
     retreats = {}
     lifts = {}
+    route_profiles = {}
+    route_pattern = re.compile(
+        r'\[queue_(left|right)_(\d+)\]: ROUTE PROFILE: points=(\d+) compact=([01]) reduced=([01]) '
+        r'fine=(\d+\.\d+) validate=(\d+\.\d+) buffers=(\d+\.\d+) timing_checks=(\d+\.\d+)')
     if log.is_file():
         with log.open(errors='replace') as lines:
             for line in lines:
+                cross = re.search(r'\[queue_left_(\d+)\]: TABLE CROSS TIMING: adaptive=([01]) mode=(\w+) '
+                                  r'dz_mm=(-?[\d.]+) angle_rad=([\d.]+) distance_m=([\d.]+) points=(\d+)', line)
+                if cross:
+                    crossings[cross[1]] = dict(enabled=cross[2]=='1', mode=cross[3], dz_mm=float(cross[4]),
+                                               angle_rad=float(cross[5]), distance_m=float(cross[6]), points=int(cross[7]))
+                carry_time = re.search(r'\[queue_left_(\d+)\]: LEFT TABLE CARRY PLAN TIMING: wall=([\d.]+) s', line)
+                if carry_time and carry_time[1] in crossings:
+                    crossings[carry_time[1]]['wall_s'] = float(carry_time[2])
+                wrist = re.search(r'\[queue_right_(\d+)\]: RIGHT WRIST REDUCED TIMING (PASSED|FALLBACK): (.*)', line)
+                if wrist:
+                    record = dict(task=int(wrist[1]), reduced=wrist[2]=='PASSED')
+                    sizes = re.match(r'raw=(\d+) input=(\d+) wall=([\d.]+) s', wrist[3])
+                    if sizes:
+                        record.update(raw=int(sizes[1]), timing_points=int(sizes[2]), wall_s=float(sizes[3]))
+                    elif not record['reduced']:
+                        record['reason'] = wrist[3]
+                    wrist_attempts.append(record)
+                attempt = re.search(r'\[queue_left_(\d+)\]: LEFT ALIGN REDUCED TIMING (PASSED|FALLBACK): execution=([01])', line)
+                if attempt:
+                    alignment_attempts.append(dict(task=int(attempt[1]), reduced=attempt[2]=='PASSED',
+                                                   execution=attempt[3]=='1'))
+                route = route_pattern.search(line)
+                if route:
+                    row = route_profiles.setdefault(f'{route[1]}_{route[2]}',
+                        dict(paths=0, points=0, reduced=0, compact=True))
+                    row['paths'] += 1
+                    row['points'] += int(route[3])
+                    row['compact'] &= route[4] == '1'
+                    row['reduced'] += int(route[5])
+                    for key, value in zip(('fine_s', 'validate_s', 'buffers_s', 'timing_checks_s'), route.groups()[5:]):
+                        row[key] = row.get(key, 0.) + float(value)
                 lift = re.search(r'\[queue_(left|right)_(\d+)\]: PICK LIFT PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
                 if lift:
                     lifts[f'{lift[1]}_{lift[2]}'] = dict(scale=float(lift[3]), planned_sim_s=float(lift[4]))
@@ -237,6 +280,35 @@ def summarize(folder):
         print('İki görev geçişinin tüm ortak hareketleri doğrulanamadı.')
     measured = stats['measured_s']
     consistent = abs(delta)<=max(2,stats['process_s']*.01)
+    stats['wrist_attempts'] = wrist_attempts
+    if wrist_attempts or stats.get('reduce_wrist_timing'):
+        passed = sum(a['reduced'] for a in wrist_attempts)
+        print(f"Sağ bilek ön kontrolü — azaltılmış giriş {passed}/{len(wrist_attempts)}, "
+              f"tam hesaba dönüş {len(wrist_attempts)-passed}")
+    stats['table_crossings'] = crossings
+    modes = {'standard':'azaltılmış', 'adaptive':'uyarlamalı', 'fallback':'tam hesaba dönüş',
+             'full':'tam hesap', 'forced':'tanılama'}
+    for index, row in crossings.items():
+        if 'wall_s' in row:
+            print(f"Masaya taşıma planı {int(index)+1} — {modes.get(row['mode'], row['mode'])}, "
+                  f"Δz {row['dz_mm']:.6f} mm, açı {row['angle_rad']:.8f} rad, "
+                  f"{row['points']} nokta, {row['wall_s']:.3f} s")
+    stats['alignment_attempts'] = alignment_attempts
+    if alignment_attempts:
+        executions = [a for a in alignment_attempts if a['execution']]
+        print(f"Masa hizalama zamanlaması — uygulamada azaltılmış giriş "
+              f"{sum(a['reduced'] for a in executions)}/{len(shapes)}, "
+              f"ön kontrol dahil tam hesaba dönüş {sum(not a['reduced'] for a in alignment_attempts)}")
+    stats['route_profiles'] = route_profiles
+    for arm, label in (('left', 'Sol'), ('right', 'Sağ')):
+        rows = [row for key, row in route_profiles.items() if key.startswith(arm+'_')]
+        if rows:
+            def total(key):
+                return sum(row[key] for row in rows)
+            print(f"{label} kol ({total('paths')} yol, {total('points')} nokta) — "
+                  f"yol hesabı {total('fine_s'):.2f} s, doğrulama {total('validate_s'):.2f} s, "
+                  f"kopyalama ve hazırlık {total('buffers_s'):.2f} s, "
+                  f"zamanlama ve son kontroller {total('timing_checks_s'):.2f} s")
     stats['pick_lifts'] = lifts
     stats.update(table_alignments=alignments, grasp_entries=entries, shelf_exits=exits, empty_retreats=retreats)
     stats.update(clock_delta_s=delta,clocks_consistent=consistent,paired_durations_sim_s=paired_durations,
@@ -440,6 +512,16 @@ def main():
     order.add_argument('--prism-first',action='store_true',help='önce prizma, sonra silindir taşı')
     order.add_argument('--trio',action='store_true',help='prizma, silindir ve küpü aynı oturumda taşı')
     parser.add_argument('--verify',choices=('full','fast'),default='full')
+    parser.add_argument('--reduce-wrist-timing', action='store_true',
+                        help='Sağ kolun standart rota ön kontrolünde 90 derecelik bilek dönüşü zamanlamasını sadeleştir')
+    parser.add_argument('--adaptive-cross-timing', action='store_true',
+                        help='Masaya uzun taşımalarda 1 mm dahil yükseklik farkına kadar azaltılmış zamanlamayı dene')
+    parser.add_argument('--reduce-align-timing', action='store_true',
+                        help='Sol kolun masa hizalamasında zamanlama girdisini azalt')
+    parser.add_argument('--compact-routes',action='store_true',
+                        help='Rota noktalarının gereksiz kopyalarını azalt')
+    parser.add_argument('--prewarm-release-gate',action='store_true',
+                        help='Bırakma izni sürecini sağ kol çalışırken hazırla (--adaptive-gate gerekir)')
     parser.add_argument('--adaptive-gate',action='store_true',
                         help='Gazebo masa izni için güncel geri bildirim bekle (--verify fast)')
     parser.add_argument('--summarize',type=Path,help='önceki bir ölçümü tekrar özetle')
@@ -452,6 +534,8 @@ def main():
         parser.error('--direct-prism için --prism-first veya --trio gerekiyor.')
     if args.paired_direct and not any(getattr(args, 'direct_' + r[0]) for r in routes[:-1]):
         parser.error('Eşzamanlı taşınacak nesnelerden birinin doğrudan rota seçeneğini açın.')
+    if args.prewarm_release_gate and not args.adaptive_gate:
+        parser.error('--prewarm-release-gate için --adaptive-gate gerekiyor.')
     if args.adaptive_gate and args.verify != 'fast':
         parser.error('--adaptive-gate için --verify fast gerekiyor.')
     if args.nvidia and not args.gui:
@@ -461,6 +545,11 @@ def main():
         parser.error('--light-gui için --gui gerekiyor.')
     child_env = dict(child_env if child_env is not None else os.environ,
                      FR3_PROFILE_LIGHT_GUI='1' if args.light_gui else '0',
+                     FR3_PROFILE_WRIST_TIMING='1' if args.reduce_wrist_timing else '0',
+                     FR3_PROFILE_ACROSS_TIMING='1' if args.adaptive_cross_timing else '0',
+                     FR3_PROFILE_ALIGN_TIMING='1' if args.reduce_align_timing else '0',
+                     FR3_PROFILE_COMPACT_ROUTES='1' if args.compact_routes else '0',
+                     FR3_PROFILE_PREWARM_GATE='1' if args.prewarm_release_gate else '0',
                      FR3_PROFILE_ADAPTIVE_GATE='1' if args.adaptive_gate else '0',
                      FR3_PROFILE_IDLE='1' if args.lighter_idle else '0',
                      FR3_PROFILE_PICK_LIFT='1' if args.faster_pick_lift else '0',
@@ -550,6 +639,7 @@ def main():
     verified = 0
     light_config = False
     gate_windows = 0
+    prewarmed = set()
     try:
         with (folder/'run.log').open('w',buffering=1) as log, (folder/'events.csv').open('w',newline='') as events, \
                 subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,
@@ -560,7 +650,12 @@ def main():
                 log.write(line)
                 if any(marker in line for marker in ('IDLE POSE 25 Hz:', 'TABLE ALIGN PLAN:',
                                                       'GRASP ENTRY PLAN:', 'SHELF EXIT PLAN:', 'EMPTY RETREAT PLAN:',
-                                                      'PICK LIFT PLAN:')):
+                                                      'PICK LIFT PLAN:', 'LEFT ALIGN REDUCED TIMING',
+                                                      'RIGHT WRIST REDUCED TIMING')):
+                    print(line.strip(),flush=True)
+                warm = re.search(r'\[queue_table_gate_(\d+)_permit\]: PREWARMED RELEASE GATE:', line)
+                if warm:
+                    prewarmed.add(int(warm[1]))
                     print(line.strip(),flush=True)
                 if 'ADAPTIVE GATE WINDOW:' in line:
                     gate_windows += 1
@@ -588,6 +683,11 @@ def main():
         rclpy.shutdown()
     stats = samples.summary()
     stats.update(reuse_pregrasp=args.reuse_pregrasp, pregrasp_offered=offered)
+    stats.update(reduce_wrist_timing=args.reduce_wrist_timing)
+    stats.update(adaptive_cross_timing=args.adaptive_cross_timing)
+    stats.update(reduce_align_timing=args.reduce_align_timing)
+    stats.update(compact_routes=args.compact_routes)
+    stats.update(prewarm_release_gate=args.prewarm_release_gate, prewarmed_tasks=sorted(prewarmed))
     stats.update(adaptive_gate=args.adaptive_gate, gate_windows=gate_windows)
     stats.update(faster_pick_lift=args.faster_pick_lift)
     stats.update(faster_empty_retreat=args.faster_empty_retreat)
@@ -646,6 +746,13 @@ def main():
             or (args.align_scale != .030 and any(
                 summary['table_alignments'].get(str(i), {}).get('scale') != args.align_scale for i in range(len(routes))))
             or set(stats['idle_pose_25hz']) != expected_idle
+            or (args.adaptive_cross_timing and any(
+                not summary['table_crossings'].get(str(i), {}).get('enabled')
+                or 'wall_s' not in summary['table_crossings'][str(i)] for i in range(len(routes))))
+            or (args.reduce_align_timing and
+                {a['task'] for a in summary['alignment_attempts'] if a['execution']} != set(range(len(routes))))
+            or (args.compact_routes and not compact_routes_verified(summary['route_profiles'], len(routes)))
+            or (args.prewarm_release_gate and prewarmed != set(range(1, len(routes))))
             or (args.adaptive_gate and gate_windows != 2 * (len(routes)-1))
             or summary['event_counts'].get('paired_segments') != 8 * (len(routes)-1)
             or (args.trio and not summary['transitions_verified']))

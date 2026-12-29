@@ -15,16 +15,29 @@ from moveit_msgs.msg import PlanningSceneComponents
 from moveit_msgs.srv import GetPlanningScene
 from std_srvs.srv import Trigger
 sys.path.insert(0, str(Path(get_package_share_directory('fr3_object_pick_test'))/'launch'))
-from table_gate_policy import validate_gate, validate_stationary, gate_window_ready, has_feedback_window
+from table_gate_policy import validate_gate, validate_stationary, gate_window_ready, has_feedback_window, check_release_manifest
 
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--manifest',required=True)
+    parser.add_argument('--await-service')
     args,ros_args=parser.parse_known_args();rclpy.init(args=ros_args)
     node=Node('left_table_gate',automatically_declare_parameters_from_overrides=True)
     code=1
     try:
-        manifest=json.loads(Path(args.manifest).read_text())
+        path=Path(args.manifest)
+        if args.await_service:
+            gate=node.create_client(Trigger,args.await_service)
+            scene=node.create_client(GetPlanningScene,'/get_planning_scene')
+            deadline=time.monotonic()+600
+            while not path.is_file():
+                if not rclpy.ok() or time.monotonic()>=deadline:
+                    raise RuntimeError('No successful right exit for release gate')
+                rclpy.spin_once(node,timeout_sec=.05)
+        manifest=json.loads(path.read_text())
+        if args.await_service:
+            check_release_manifest(manifest,args.await_service)
+            node.get_logger().info('PREWARMED RELEASE GATE: right exit confirmed, starting fresh observations')
         check_both=any(manifest.get(k) for k in ('clearance_object','right_held','above_pedestal'))
         if not manifest['service'].startswith('/prism_queue/session_'):
             raise ValueError('Session-scoped gate service required')
@@ -53,7 +66,8 @@ def main():
             if check_both:
                 joints(msg,'left')
         subscriptions.append(node.create_subscription(JointState,'/joint_states',observe_joints,qos_profile_sensor_data))
-        gate=node.create_client(Trigger,manifest['service']);scene=node.create_client(GetPlanningScene,'/get_planning_scene')
+        if not args.await_service:
+            gate=node.create_client(Trigger,manifest['service']);scene=node.create_client(GetPlanningScene,'/get_planning_scene')
         deadline=time.monotonic()+600
         def wait(predicate):
             while rclpy.ok() and time.monotonic()<deadline:

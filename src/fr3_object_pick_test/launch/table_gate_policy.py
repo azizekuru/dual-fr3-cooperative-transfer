@@ -2,6 +2,13 @@
 import math
 
 
+def check_release_manifest(manifest, service):
+    if (not service.startswith('/prism_queue/session_') or not service.endswith('/continue_to_table')
+            or manifest.get('service') != service or manifest.get('adaptive_gate') is not True
+            or not manifest.get('above_pedestal') or manifest.get('clearance_object') or manifest.get('right_held')):
+        raise ValueError('Unexpected release gate manifest')
+
+
 def has_feedback_window(samples, now):
     return (len(samples) >= 3 and samples[-1][0] - samples[0][0] >= .5
             and 0 <= now - samples[-1][0] < 1)
