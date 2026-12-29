@@ -457,6 +457,78 @@ ayarlarıyla başlatılır. `--nvidia` olmadan grafik ortamı aynen korunur
 ve glxinfo gerekmez. `profile.json` içindeki `nvidia_probe_renderer`
 ön kontrolün sonucudur. Gazebo'nun GPU kullanımını ölçmez.
 
+### Başarılı kavrama duruşunu yeniden deneme
+
+`profile_pair.py` komutuna `--reuse-pregrasp` ekleyip aynı görevleri
+iki defa çalıştırın. İlk tam başarılı ölçümde eşzamanlı çalışan sol
+kolun 12 cm yaklaşma mesafesindeki uygun duruşları, nesne profili ve
+kaynak bölmeye göre `log/pregrasp_seeds.json` dosyasına yazılır.
+İlk görev bağımsız olduğu için kapsam dışındadır. Seçenek verilmezse
+kayıt okunmaz veya değiştirilmez.
+
+İkinci ölçümde kayıtlı eklem açıları ters kinematik için başlangıç
+tahminidir. Güncel sahnede eklem sınırları, çarpışmalar, kavrama girişi,
+kaldırma, raftan çıkış ve öngörülen masa rotası tekrar denetlenir.
+Taşıma payı en az 0,10 rad ise `PREGRASP SEED ACCEPTED` yazılır.
+Aday elenirse `PREGRASP SEED REJECTED` sonrasında normal arama çalışır.
+Masa izni alındığında güncel sahneyle yapılan denetim korunur.
+Başarısız oturum önceki kayıtları değiştirmez.
+
+### Masa üzerinde hizalama
+
+Gazebo deneyinde `--faster-table-align` sol kolun masa üzerinde nesneyi
+hizalama adımının eklem zamanlama katsayısını 0,030'dan 0,045'e çıkarır.
+Ön kontrol ve yürütmede aynı katsayı kullanılır. Uç nokta hız sınırları
+0,10 m/s ve 0,30 rad/s olarak kalır. Son indirme, kavrayıcı açma ve
+masa izinleri değişmez. Seçenek kullanılmadığında katsayı 0,030'dur.
+
+`summary.json` içindeki `table_alignments` eşzamanlama öncesi plan sürelerini,
+`paired_durations_sim_s` ise iki kol için ortak plan sürelerini gösterir.
+Üçlü görevde 7 ve 15 numaralı ortak hareketleri ve toplam süreyi kıyaslayın.
+
+### Görev dışındaki nesnelerin veri yükü
+
+Sabit kuyruk ölçümünde `profile_pair.py --lighter-idle` seçeneği, listedeki
+hiçbir görevde taşınmayacak nesnelerin Gazebo konum yayınını 100 Hz'den
+25 Hz'e düşürür. Bu nesnelerin temas sensörleri Gazebo'da kalır ancak
+temas mesajları ROS'a aktarılmaz. Tüm nesnelerin konumları sahne ve masa
+kontrollerinde kullanılmaya devam eder. Fizik adımı, kontrolcüler ve
+taşınacak nesnelerin yayınları değişmez. Canlı oturumlar kapsam dışıdır.
+
+`profile.json` içinde `idle_pose_25hz` uygulamanın kapsadığı nesneleri
+gösterir. Karşılaştırma için aynı görevleri yalnızca bu seçeneği
+değiştirerek tekrarlayın. Toplam süreyi RTF ve simülasyon süresiyle
+birlikte değerlendirin.
+
+### Masa izni bekleme süresi
+
+Gazebo deneyinde `profile_pair.py --verify fast --adaptive-gate` ile
+yaklaşma ve bırakma öncesinde sabit üç saniyelik bekleme yerine yeni
+ölçümler beklenir. En az bir gerçek saniye ve 0,6 simülasyon saniyesi
+geçmelidir. İki kolun eklem verileri ve tüm nesnelerin pozları güncel
+olmalıdır. Hareketsizlik, tutulan nesneler, masa doluluğu ve planlama
+sahnesi kontrolleri korunur. Eksik geri bildirim izin vermez.
+
+Üç nesneli deneyde dört `ADAPTIVE GATE WINDOW` kaydı beklenir.
+Raporun masa izni bekleme toplamı, servis başlangıcı dahil sol kolun
+hazır bildiriminden izni kabul etmesine kadar geçen süredir.
+İzin sonrası rota kontrolü ayrıca ölçülür. Karşılaştırma için yalnızca
+`--adaptive-gate` seçeneğini kaldırın.
+
+### Sade Gazebo görünümü
+
+ROS 2 Jazzy ve Gazebo Harmonic kurulumunda aynı ölçüm komutuna
+`--gui --light-gui` eklenebilir. NVIDIA seçimi bağımsızdır. Bu seçenek
+oturuma özel 800 × 600 pencere ayarı oluşturur, gölgeleri kapatır ve
+3B sahne, kamera, oynatma ve zaman göstergesi için gerekli eklentileri
+yükler. Kullanıcının kayıtlı pencere ayarları değiştirilmez.
+
+Karşılaştırmada yalnızca `--light-gui` seçeneğini değiştirin. Pencereyi
+büyütmeden aynı görevleri tekrarlayın. `profile.json` içindeki
+`light_gui_configured` başlatıcının yapılandırmayı hazırladığını gösterir.
+Başarılı denemelerin `rtf`, `sim_s` ve `process_s` değerlerini birlikte
+karşılaştırın.
+
 ### Kavrama girişinde zamanlama
 
 Tek başına veya eşzamanlı çalışan kol boş tutucuyla yaklaşırken zamanlama

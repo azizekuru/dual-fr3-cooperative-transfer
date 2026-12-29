@@ -22,6 +22,8 @@ from fr3_task_interface.objects import transfer_profile
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from prism_scene import carry_parameters, cell_center, generate, legacy_module
 from prism_identity import object_binding
+from light_gui import prepare_view
+from prism_queue_scene import idle_objects
 from prism_queue_scene import queue_inventory, scene_objects, object_model
 
 
@@ -62,6 +64,8 @@ def setup(context):
     overlap = LaunchConfiguration('overlap').perform(context) == 'true'
     pipeline = LaunchConfiguration('pipeline').perform(context) == 'true'
     early = LaunchConfiguration('early_table').perform(context) == 'true'
+    adaptive_gate = (early and verify_mode == 'fast' and
+                     os.environ.get('FR3_PROFILE_ADAPTIVE_GATE') == '1')
     if paired_direct and not (pipeline and (direct_cube or direct_cylinder or direct_prism)):
         raise ValueError('Paired direct approach requires pipeline and a direct shape option')
     if early and not pipeline:
@@ -144,26 +148,39 @@ def setup(context):
     library = os.path.join(get_package_prefix('moveit_ros_move_group'),'lib','libmoveit_move_group_default_capabilities.so')
     env = {'LD_PRELOAD':[library,' ',EnvironmentVariable('LD_PRELOAD',default_value='')]} if os.path.isfile(library) else {}
     bringup = get_package_share_directory('franka_gazebo_bringup')
+    gz_args = '-r -s' if headless else '-r'
+    if not headless and os.environ.get('FR3_PROFILE_LIGHT_GUI') == '1':
+        config = Path(get_package_prefix('gz_sim_vendor')) / 'opt/gz_sim_vendor/share/gz/gz-sim8/gui/gui.config'
+        view = prepare_view(world, config)
+        gz_args += f' --gui-config {view}'
+        print(f'LIGHT GUI CONFIG: {view}', flush=True)
     actions = [LogInfo(msg=f'SEQUENTIAL QUEUE START: session={session} tasks={len(tasks)} objects={len(records)}; one Gazebo session'),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(os.path.join(bringup,'launch/gazebo_fr3_duo_example.launch.py')),
-            launch_arguments={'rviz':'false','world':str(world),'robot_description_file':robot,'shelf2_y':'1.25','box_weld':'false','gz_args':'-r -s' if headless else '-r'}.items()),
+            launch_arguments={'rviz':'false','world':str(world),'robot_description_file':robot,'shelf2_y':'1.25','box_weld':'false','gz_args':gz_args}.items()),
         Node(package='moveit_ros_move_group',executable='move_group',output='screen',additional_env=env,
              parameters=[moveit.to_dict(),{'use_sim_time':True,'trajectory_execution.allowed_execution_duration_scaling':15.,'trajectory_execution.allowed_goal_duration_margin':30.}])]
     bridge_args = ['/compartment/shelf2_contacts@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts',
         '/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/table_contacts/contact@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts']
     remaps = [('/world/empty/model/fr3_duo_gazebo/link/table_link/sensor/table_contacts/contact','/placement/table_contacts')]
+    idle = idle_objects(records, tasks, enabled=os.environ.get('FR3_PROFILE_IDLE') == '1',
+                        live=live, probe=occupied_table_probe)
+    if idle:
+        status['idle_pose_25hz'] = sorted(idle)
+        print(f'IDLE POSE 25 Hz: {sorted(idle)}',flush=True)
     for record in records:
         binding = object_binding(record['object_id']);model_file = folder/(record['object_id']+'.sdf')
-        ET.ElementTree(object_model(template,record)).write(model_file)
+        passive = record['object_id'] in idle
+        ET.ElementTree(object_model(template,record,idle=passive)).write(model_file)
         center = record['center']
         actions.append(Node(package='ros_gz_sim',executable='create',name='spawn_'+record['object_id'],output='screen',
             arguments=['-world','empty','-name',record['object_id'],'-allow_renaming','false','-file',str(model_file),
                        '-x',str(center[0]),'-y',str(center[1]),'-z',str(center[2]+.051),
                        '-Y',str(record.get('yaw',0.0))]))
-        bridge_args += [binding['gazebo_pose_topic']+'@geometry_msgs/msg/PoseStamped[gz.msgs.Pose',
-                        binding['gazebo_contact_topic']+'@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts']
-        remaps += [(binding['gazebo_pose_topic'],binding['object_pose_topic']),
-                   (binding['gazebo_contact_topic'],binding['object_contact_topic'])]
+        bridge_args.append(binding['gazebo_pose_topic']+'@geometry_msgs/msg/PoseStamped[gz.msgs.Pose')
+        remaps.append((binding['gazebo_pose_topic'],binding['object_pose_topic']))
+        if not passive:
+            bridge_args.append(binding['gazebo_contact_topic']+'@ros_gz_interfaces/msg/Contacts[gz.msgs.Contacts')
+            remaps.append((binding['gazebo_contact_topic'],binding['object_contact_topic']))
     actions.append(Node(package='ros_gz_bridge',executable='parameter_bridge',output='screen',arguments=bridge_args,remappings=remaps))
     expected = {r['object_id']:r for r in records}
     paired_action = f'/prism_queue/session_{session}/paired_motion'
@@ -219,12 +236,23 @@ def setup(context):
                 raise ValueError('Invalid pipeline staging geometry')
             staging[index] = [center[0] + (tx-center[0])*(stop_y-start_y)/(ty-start_y), stop_y, tz]
             forecast['pipeline_stop'] = staging[index]
+        if paired_left:
+            key = f"FR3_PROFILE_SEED_{task['object_profile']}_{task['source']}"
+            if key in os.environ:
+                try:
+                    seed = [float(v) for v in os.environ[key].split()]
+                    if len(seed) == 7 and all(math.isfinite(v) for v in seed):
+                        forecast['pregrasp_seed'] = seed
+                except ValueError:
+                    pass
         left_nodes.append(Node(package='fr3_object_pick_test',executable='prism_pick_test',name=f'queue_left_{index}',output='screen',
             parameters=params+[{'source_center':center,'support_z':surface,'stage':'table_place','force_timing_fallback':False,
                                 'reduce_table_timing_points':reduce_table_timing_points,
                                 'pause_before_table':staged_left or paired_left,'defer_table_plan':defer_table_plan or paired_left,
                                 'queue_motion_action':paired_action if paired_left else '',
                                 'early_table':early and paired_left,
+                                'adaptive_gate':adaptive_gate and paired_left,
+                                'faster_table_align':os.environ.get('FR3_PROFILE_ALIGN') == '1',
                                 'table_wait_seconds':600 if paired_left else (480 if clear_occupied_table else 60),
                                 'table_gate_service':gate_services[index], **forecast}]))
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
@@ -306,6 +334,7 @@ def setup(context):
             extra = {'above_pedestal':pedestal_wait[index]}
         write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index]+('/approach' if approach else ''),
             'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
+            'adaptive_gate':adaptive_gate and not clearance_object and index > 0,
             'clearance_object':clearance_object,'pipeline_stop':staging.get(index),**extra})
         gate = Node(package='fr3_object_pick_test',executable='left_table_gate.py',name=f'queue_table_gate_{index}_{suffix}',
             output='screen',arguments=['--manifest',str(manifest)],parameters=[{'use_sim_time':True}])

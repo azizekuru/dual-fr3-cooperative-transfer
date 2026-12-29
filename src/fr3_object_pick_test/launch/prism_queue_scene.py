@@ -46,8 +46,24 @@ def scene_objects(data, cfg):
     return result
 
 
-def object_model(template, record):
+def idle_objects(records, tasks, *, enabled, live, probe):
+    """Only a fixed queue can rule out later contact subscribers."""
+    if not enabled or live or probe or not tasks:
+        return set()
+    ids = {record['object_id'] for record in records}
+    active = {task['object_id'] for task in tasks}
+    if not active <= ids:
+        raise ValueError('A queued object is absent from the scene')
+    return ids - active
+
+
+def object_model(template, record, *, idle=False):
     root = ET.parse(template).getroot();root.find('model').set('name', record['object_id'])
+    if idle:
+        rate = root.find(".//plugin[@name='gz::sim::systems::PosePublisher']/update_frequency")
+        if rate is None:
+            raise ValueError('Missing pose publisher for idle object')
+        rate.text = '25'
     spec = record['spec'];g = geometry(spec);physical = properties(spec)
     for parent in root.findall('.//geometry'):
         for child in list(parent):

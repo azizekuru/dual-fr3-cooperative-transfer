@@ -15,7 +15,7 @@ from moveit_msgs.msg import PlanningSceneComponents
 from moveit_msgs.srv import GetPlanningScene
 from std_srvs.srv import Trigger
 sys.path.insert(0, str(Path(get_package_share_directory('fr3_object_pick_test'))/'launch'))
-from table_gate_policy import validate_gate, validate_stationary
+from table_gate_policy import validate_gate, validate_stationary, gate_window_ready
 
 
 def main():
@@ -62,8 +62,28 @@ def main():
             raise RuntimeError('Left-stage coordinator timeout')
         wait(lambda:gate.service_is_ready() and scene.service_is_ready())
         node.get_logger().info('LEFT TABLE GATE HOLD CHECK: checking object poses and joint feedback')
-        # Let the left process exercise its live grasp monitor before granting.
-        start=time.monotonic();wait(lambda:time.monotonic()-start>=3)
+        start=time.monotonic()
+        adaptive = (manifest.get('adaptive_gate') is True and not manifest.get('clearance_object')
+                    and bool(manifest.get('right_held') or manifest.get('above_pedestal')))
+        if adaptive:
+            # Do not credit samples collected before the left actor reached its gate.
+            for history in joint_samples.values():
+                history.clear()
+            start_ns=node.get_clock().now().nanoseconds
+            ids=[r['object_id'] for r in manifest['objects']]
+            def window_ready():
+                nonlocal start_ns
+                now=time.monotonic()
+                sim=node.get_clock().now().nanoseconds
+                if start_ns <= 0:
+                    start_ns=sim
+                if now-start > 18:
+                    raise RuntimeError('Adaptive table gate missing fresh simulation feedback')
+                return gate_window_ready(now-start,start_ns,sim,joint_stamp,stamps,ids,joint_samples,now)
+            wait(window_ready)
+            node.get_logger().info(f'ADAPTIVE GATE WINDOW: wall={time.monotonic()-start:.3f} s')
+        else:
+            wait(lambda:time.monotonic()-start>=3)
         # Discovery and joint feedback may arrive later than the pose topics.
         # Require a complete stationary window before querying the scene.
         deadline=min(deadline,time.monotonic()+15)
@@ -87,6 +107,8 @@ def main():
                       expected_table_object=clearance_object)
         if check_both:
             validate_stationary(joint_samples['left'],now,'left')
+        if adaptive and not window_ready():
+            raise RuntimeError('Adaptive table gate feedback stale after scene query')
         if clearance_object:
             node.get_logger().info('LEFT HOLD VERIFIED FOR TABLE CLEARANCE')
             code=0

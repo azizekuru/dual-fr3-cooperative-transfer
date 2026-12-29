@@ -4,7 +4,33 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'launch'))
-from table_gate_policy import validate_gate
+from table_gate_policy import validate_gate, gate_window_ready
+
+
+class GateWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.args = dict(elapsed=1.2, start_ns=1000000000, now_ns=1600000000,
+                         joint_stamps=dict(left=1590000000, right=1580000000),
+                         pose_stamps=dict(a=1590000000, b=1580000000), ids=['a','b'],
+                         samples={arm:[(t,[0.]*7,[0.]*7) for t in (.3,.6,.9)]
+                                  for arm in ('left','right')}, now=1.)
+
+    def test_complete_evidence(self):
+        self.assertTrue(gate_window_ready(**self.args))
+
+    def test_no_early_permission(self):
+        for change in [dict(elapsed=.99), dict(now_ns=1599999999), dict(start_ns=0),
+                       dict(now_ns=900000000), dict(joint_stamps=dict(left=1590000000)),
+                       dict(pose_stamps=dict(a=1590000000)), dict(now_ns=1900000000)]:
+            with self.subTest(change=change):
+                self.assertFalse(gate_window_ready(**{**self.args, **change}))
+
+    def test_either_arm_moving_blocks_permit(self):
+        for arm in ('left','right'):
+            samples=copy.deepcopy(self.args['samples'])
+            samples[arm][-1][2][0]=.1
+            with self.assertRaises(ValueError):
+                gate_window_ready(**{**self.args, 'samples':samples})
 
 
 class GateTests(unittest.TestCase):

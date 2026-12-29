@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import subprocess
@@ -11,6 +12,48 @@ import time
 from pathlib import Path
 
 from fr3_task_interface.inventory import Inventory
+from fr3_task_interface.objects import transfer_profile
+from fr3_task_interface.storage import write_json
+
+
+def valid_seed(values):
+    return (isinstance(values, list) and len(values) == 7 and
+            all(type(v) in (int, float) and -7 < v < 7 and math.isfinite(v) for v in values))
+
+
+def load_seeds(path):
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            return {key: values for key, values in data.items() if valid_seed(values)}
+    except (OSError, ValueError):
+        pass
+    print('Duruş kaydı okunamadı. Normal arama kullanılacak.')
+    return {}
+
+
+def record_seed(line, keys, candidates):
+    match = re.search(r'\[queue_left_(\d+)\]: PREGRASP SEED CANDIDATE: (.*)', line)
+    if not match or not 0 < int(match[1]) < len(keys):
+        return
+    try:
+        values = [float(v) for v in match[2].split()]
+    except ValueError:
+        return
+    if valid_seed(values):
+        candidates[keys[int(match[1])]] = values
+
+
+def save_seeds(path, keys, candidates, successful):
+    if not successful:
+        return
+    seeds = load_seeds(path)
+    for key in keys[1:]:
+        seeds.pop(key, None)
+    seeds.update(candidates)
+    write_json(path, seeds)
 
 
 def pair_routes(cylinder_last=False, prism_first=False, trio=False):
@@ -83,6 +126,7 @@ def summarize(folder):
             key = actor[1]
             for name, begin, end in (
                     ('table_permit','LEFT SOURCE READY:', 'LEFT TABLE PERMIT ACCEPTED:'),
+                    ('after_permit_plan','LEFT TABLE PERMIT ACCEPTED:', 'DEFERRED TABLE ROUTE QUALIFIED:'),
                     ('release_permit','LEFT RELEASE READY:', 'LEFT RELEASE PERMIT ACCEPTED:'),
                     ('right_start_to_route','PRISM OBJECT BINDING:', 'SHELF SEARCH QUALIFIED:'),
                     ('left_start_to_preflight','PRISM OBJECT BINDING:', 'PRISM PREFLIGHT PASSED:')):
@@ -106,9 +150,13 @@ def summarize(folder):
     # Also support older runs where these markers were not copied to events.csv.
     log = folder / 'run.log'
     transitions = []
+    alignments = {}
     if log.is_file():
         with log.open(errors='replace') as lines:
             for line in lines:
+                align = re.search(r'\[queue_left_(\d+)\]: TABLE ALIGN PLAN: scale=(\d+\.\d+) duration=(\d+\.\d+) sim s', line)
+                if align:
+                    alignments[align[1]] = dict(scale=float(align[2]), planned_sim_s=float(align[3]))
                 pickup = re.search(r'PAIRED PICKUP: left task (\d+), right task (\d+)', line)
                 if pickup:
                     transitions.append(dict(left=int(pickup[1]), right=int(pickup[2]), segments=[]))
@@ -151,6 +199,7 @@ def summarize(folder):
         print('İki görev geçişinin tüm ortak hareketleri doğrulanamadı.')
     measured = stats['measured_s']
     consistent = abs(delta)<=max(2,stats['process_s']*.01)
+    stats.update(table_alignments=alignments)
     stats.update(clock_delta_s=delta,clocks_consistent=consistent,paired_durations_sim_s=paired_durations,
                  event_counts=counts,stage_totals_s=totals)
     if len(scene_times) == 2 and scene_times[1] > scene_times[0]:
@@ -167,11 +216,20 @@ def summarize(folder):
         print('Eklem hareketi ölçülemedi.')
     print(f"Ortak hareket {counts.get('paired_segments',0)} | Sağ kol raf hareketleri "
           f"{totals.get('right_leg_sim',0):.1f} sim s")
+    if 'table_permit' in totals and 'release_permit' in totals:
+        print(f"Masa izni bekleme — yaklaşma {totals['table_permit']:.1f} s, "
+              f"bırakma {totals['release_permit']:.1f} s, "
+              f"toplam {totals['table_permit']+totals['release_permit']:.1f} s")
+    if 'after_permit_plan' in totals:
+        print(f"İzin sonrası rota kontrolü — {totals['after_permit_plan']:.1f} s")
     if 'right_route_recheck' in totals:
         print(f"Raf yolu yeniden kontrolü {totals['right_route_recheck']:.1f} s "
               f"({counts['right_route_recheck']} rota) | Azaltılmış zamanlama "
               f"{counts.get('right_reduced_passed', 0)} | Tam hesaba dönüş "
               f"{counts.get('right_reduced_fallback', 0)}")
+    if alignments:
+        print(f"Masa hizalama planları — {len(alignments)} görev, "
+              f"{sum(a['planned_sim_s'] for a in alignments.values()):.2f} sim s")
     if paired_durations:
         if counts.get('forced_entry_tests'):
             print('Tanılama koşusu — giriş zamanlaması hatası kasıtlı tetiklendi.')
@@ -265,6 +323,13 @@ def main():
     from sensor_msgs.msg import JointState
     parser = argparse.ArgumentParser()
     parser.add_argument('--gui',action='store_true')
+    parser.add_argument('--faster-table-align',action='store_true',
+                        help='Gazebo’da sol kolun masa üzerindeki hizalama hızını artır')
+    parser.add_argument('--lighter-idle',action='store_true',
+                        help='Kuyruk dışı nesnelerin konumlarını 25 Hz ile yayınla, temaslarını ROS’a taşıma')
+    parser.add_argument('--reuse-pregrasp', action='store_true',
+                        help='Başarılı görevlerdeki sol kol duruşlarını kaydet ve yeniden dene')
+    parser.add_argument('--light-gui', action='store_true', help='Gazebo Harmonic için sade görünüm (--gui ile)')
     parser.add_argument('--nvidia', action='store_true', help='WSLg üzerinde NVIDIA hızlandırmasını dene (--gui ile)')
     parser.add_argument('--faster-shelf-transit',action='store_true')
     parser.add_argument('--reduce-shelf-timing-points',action='store_true')
@@ -284,6 +349,8 @@ def main():
     order.add_argument('--prism-first',action='store_true',help='önce prizma, sonra silindir taşı')
     order.add_argument('--trio',action='store_true',help='prizma, silindir ve küpü aynı oturumda taşı')
     parser.add_argument('--verify',choices=('full','fast'),default='full')
+    parser.add_argument('--adaptive-gate',action='store_true',
+                        help='Gazebo masa izni için güncel geri bildirim bekle (--verify fast)')
     parser.add_argument('--summarize',type=Path,help='önceki bir ölçümü tekrar özetle')
     args = parser.parse_args()
     if args.summarize:
@@ -294,15 +361,36 @@ def main():
         parser.error('--direct-prism için --prism-first veya --trio gerekiyor.')
     if args.paired_direct and not any(getattr(args, 'direct_' + r[0]) for r in routes[:-1]):
         parser.error('Eşzamanlı taşınacak nesnelerden birinin doğrudan rota seçeneğini açın.')
+    if args.adaptive_gate and args.verify != 'fast':
+        parser.error('--adaptive-gate için --verify fast gerekiyor.')
     if args.nvidia and not args.gui:
         parser.error('--nvidia için --gui gerekiyor.')
     child_env, nvidia_renderer = graphics_environment(args.nvidia)
+    if args.light_gui and not args.gui:
+        parser.error('--light-gui için --gui gerekiyor.')
+    child_env = dict(child_env if child_env is not None else os.environ,
+                     FR3_PROFILE_LIGHT_GUI='1' if args.light_gui else '0',
+                     FR3_PROFILE_ADAPTIVE_GATE='1' if args.adaptive_gate else '0',
+                     FR3_PROFILE_IDLE='1' if args.lighter_idle else '0',
+                     FR3_PROFILE_ALIGN='1' if args.faster_table_align else '0')
     Path('log').mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir='log',prefix='pair_profile_')).resolve()
     print(folder,flush=True)
     inv = Inventory(Inventory.initial_state('mixed'))
+    keys = []
     for _, source, target in routes:
-        inv.prepare(source, target)
+        task = inv.prepare(source, target)
+        keys.append(transfer_profile(inv.data['objects'][task['object_id']]) + '_' + source)
+    seed_file = folder.parent / 'pregrasp_seeds.json'
+    candidates = {}
+    seeds = load_seeds(seed_file) if args.reuse_pregrasp else {}
+    for key in keys:
+        child_env.pop('FR3_PROFILE_SEED_' + key, None)
+    offered = [key for key in keys[1:] if key in seeds]
+    for key in offered:
+        child_env['FR3_PROFILE_SEED_' + key] = ' '.join(map(str, seeds[key]))
+    if args.reuse_pregrasp:
+        print(f'Kayıtlı kavrama adayı {len(offered)}/{len(keys)-1} — {seed_file}', flush=True)
     state = folder/'state.json'
     state.write_text(json.dumps(inv.data))
     command = ['ros2','run','fr3_task_interface','task_menu','--state',str(state),
@@ -360,11 +448,13 @@ def main():
     thread = threading.Thread(target=listen)
     thread.start()
     markers = re.compile(r'QUEUE SCENE VERIFIED|OBJECT BINDING|PREFLIGHT PASSED|SHELF SEARCH QUALIFIED|'
-                         r'PAIRED (START|PASSED)|HOLD PASSED|PLACE PASSED|PERMIT ACCEPTED|'
+                         r'PAIRED (START|PASSED)|HOLD PASSED|PLACE PASSED|PERMIT ACCEPTED|DEFERRED TABLE ROUTE QUALIFIED|'
                          r'RELEASE READY|SOURCE READY|LEG TIMING|CARRY PLAN TIMING|PARK PASSED|FAILED|'
                          r'\[arm_[12]_controller\]: (Accepted new action goal|Goal reached)')
     start, epoch = time.monotonic(), time.time()
     verified = 0
+    light_config = False
+    gate_windows = 0
     try:
         with (folder/'run.log').open('w',buffering=1) as log, (folder/'events.csv').open('w',newline='') as events, \
                 subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,
@@ -373,6 +463,17 @@ def main():
             writer.writerow(['monotonic_s','wall_s','sim_s','event'])
             for line in process.stdout:
                 log.write(line)
+                if 'IDLE POSE 25 Hz:' in line or 'TABLE ALIGN PLAN:' in line:
+                    print(line.strip(),flush=True)
+                if 'ADAPTIVE GATE WINDOW:' in line:
+                    gate_windows += 1
+                    print(line.strip(),flush=True)
+                if args.reuse_pregrasp and 'PREGRASP SEED' in line:
+                    record_seed(line, keys, candidates)
+                    print(line.strip(), flush=True)
+                if 'LIGHT GUI CONFIG:' in line:
+                    light_config = True
+                    print(line.strip(), flush=True)
                 if 'QUEUE SCENE VERIFIED:' in line:
                     verified += 1
                     samples.active = verified == 1
@@ -389,11 +490,17 @@ def main():
         node.destroy_node()
         rclpy.shutdown()
     stats = samples.summary()
+    stats.update(reuse_pregrasp=args.reuse_pregrasp, pregrasp_offered=offered)
+    stats.update(adaptive_gate=args.adaptive_gate, gate_windows=gate_windows)
+    stats.update(faster_table_align=args.faster_table_align)
     stats.update(process_s=time.monotonic()-start,wall_s=time.time()-epoch,gui=args.gui,
                  scene_checks=verified,exit_code=code,nvidia_requested=args.nvidia,
-                 nvidia_probe_renderer=nvidia_renderer)
+                 nvidia_probe_renderer=nvidia_renderer, light_gui_requested=args.light_gui,
+                 light_gui_configured=light_config)
     reports = list(folder.glob('simulation_runs/*/report.json'))
     report = json.loads(reports[0].read_text()) if len(reports)==1 else {}
+    stats.update(lighter_idle=args.lighter_idle,idle_pose_25hz=report.get('idle_pose_25hz',[]))
+    expected_idle = set(inv.data['objects']) - {t['object_id'] for t in inv.data['tasks']} if args.lighter_idle else set()
     stats.update(result=report.get('status'),queue_s=report.get('elapsed_s'),
                  faster_shelf_transit=report.get('faster_shelf_transit',False),
                  reduce_shelf_timing_points=report.get('reduce_shelf_timing_points',False),
@@ -413,7 +520,7 @@ def main():
                  verify=report.get('verify','full'))
     (folder/'profile.json').write_text(json.dumps(stats,indent=2))
     summary = summarize(folder)
-    if (code or verified != 2 or stats['result']!='succeeded' or not stats['measured_s']
+    failed = (code or light_config != args.light_gui or verified != 2 or stats['result']!='succeeded' or not stats['measured_s']
             or report.get('completed') != len(routes) or stats['faster_shelf_transit'] != args.faster_shelf_transit
             or stats['reduce_shelf_timing_points'] != args.reduce_shelf_timing_points
             or stats['faster_free_motion'] != args.faster_free_motion
@@ -427,9 +534,18 @@ def main():
             or stats['direct_prism'] != args.direct_prism
             or stats['paired_direct'] != args.paired_direct
             or stats['verify'] != args.verify
+            or (args.faster_table_align and any(
+                summary['table_alignments'].get(str(i), {}).get('scale') != .045 for i in range(len(routes))))
+            or set(stats['idle_pose_25hz']) != expected_idle
+            or (args.adaptive_gate and gate_windows != 2 * (len(routes)-1))
             or summary['event_counts'].get('paired_segments') != 8 * (len(routes)-1)
-            or (args.trio and not summary['transitions_verified'])):
+            or (args.trio and not summary['transitions_verified']))
+    if args.reuse_pregrasp:
+        save_seeds(seed_file, keys, candidates, not failed)
+    if failed:
         raise SystemExit('Aktarım veya ölçüm tamamlanamadı. run.log dosyasına bak.')
+    if args.reuse_pregrasp:
+        print(f'Bu oturumda kaydedilen kavrama duruşu sayısı — {len(candidates)}')
 
 
 if __name__ == '__main__':

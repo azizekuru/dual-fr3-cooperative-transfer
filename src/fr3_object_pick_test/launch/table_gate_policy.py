@@ -2,6 +2,20 @@
 import math
 
 
+def gate_window_ready(elapsed, start_ns, now_ns, joint_stamps, pose_stamps, ids, samples, now):
+    """Only newly observed feedback can shorten the fixed wait in fast simulation."""
+    if elapsed < 1.0 or start_ns <= 0 or now_ns - start_ns < 600_000_000:
+        return False
+    for stamps, keys in ((joint_stamps, ('left', 'right')), (pose_stamps, ids)):
+        for key in keys:
+            stamp = stamps.get(key, -1)
+            if stamp <= start_ns or abs(now_ns - stamp) > 200_000_000:
+                return False
+    for arm in ('left', 'right'):
+        validate_stationary(samples[arm], now, arm)
+    return True
+
+
 def validate_gate(manifest, poses, received, right_samples, attached, world_ids, now, *, expected_table_object=None):
     held = manifest['object_id']
     right = manifest.get('right_held')

@@ -13,6 +13,47 @@ profile = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / '
 
 
 class ProfilePairTest(unittest.TestCase):
+    def test_alignment_plan_is_separate_from_paired_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder/'profile.json').write_text(json.dumps(dict(
+                process_s=10, wall_s=10, measured_s=0, result='succeeded')))
+            (folder/'events.csv').write_text('monotonic_s,event\n1,PAIRED START: segment=7 duration=15.000 sim s\n')
+            (folder/'run.log').write_text(
+                '[queue_left_0]: TABLE ALIGN PLAN: scale=0.045 duration=9.110 sim s\n'
+                '[queue_left_1]: TABLE ALIGN PLAN: scale=0.045 duration=10.850 sim s\n')
+            result = profile['summarize'](folder)
+            self.assertEqual(result['table_alignments']['1'], dict(scale=.045, planned_sim_s=10.85))
+            self.assertEqual(result['paired_durations_sim_s']['7'], 15.)
+
+    def test_seed_requires_matching_paired_actor_and_seven_finite_joints(self):
+        keys = ['prism60_s1r3c1', 'cylinder40_s1r3c2', 'cube40_s1r1c1']
+        candidates = {}
+        for actor in ['queue_left_0', 'queue_left_3', 'queue_right_1']:
+            profile['record_seed'](f'[{actor}]: PREGRASP SEED CANDIDATE: 1 2 3 0 0 0 0', keys, candidates)
+        prefix = '[queue_left_1]: PREGRASP SEED CANDIDATE: '
+        for tail in ['oops', '1 2', '1 2 3 0 0 0 nan', '1 2 3 0 0 0 inf']:
+            profile['record_seed'](prefix + tail, keys, candidates)
+        self.assertEqual(candidates, {})
+        profile['record_seed'](prefix + '1 2 3 -2.1 0 0 0', keys, candidates)
+        self.assertEqual(candidates, {keys[1]: [1, 2, 3, -2.1, 0, 0, 0]})
+
+    def test_seed_cache_only_updates_after_complete_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'seeds.json'
+            keys = ['prism60_s1r3c1', 'cylinder40_s1r3c2']
+            other = {'cube40_s1r3c2': [1.0]*7}
+            path.write_text(json.dumps(other))
+            candidates = {keys[1]: [0.1]*7}
+            profile['save_seeds'](path, keys, candidates, False)
+            self.assertEqual(profile['load_seeds'](path), other)
+            profile['save_seeds'](path, keys, candidates, True)
+            self.assertEqual(profile['load_seeds'](path), {**other, **candidates})
+            profile['save_seeds'](path, keys, {}, True)
+            self.assertEqual(profile['load_seeds'](path), other)
+            path.write_text('{')
+            self.assertEqual(profile['load_seeds'](path), {})
+
     @patch('subprocess.run')
     def test_default_graphics_never_probes(self, run):
         self.assertEqual(profile['graphics_environment'](False), (None, None))

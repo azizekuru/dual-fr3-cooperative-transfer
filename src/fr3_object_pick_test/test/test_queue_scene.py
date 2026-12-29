@@ -1,13 +1,14 @@
 import copy
 import sys
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from fr3_task_interface.inventory import CELLS, Inventory, cell_key
 from fr3_task_interface.objects import definition
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'launch'))
 from prism_scene import legacy_module
-from prism_queue_scene import queue_inventory, scene_objects, object_model
+from prism_queue_scene import queue_inventory, scene_objects, object_model, idle_objects
 
 
 def demo(count):
@@ -26,6 +27,28 @@ def demo(count):
 
 
 class QueueSceneTests(unittest.TestCase):
+    def test_idle_selection_protects_all_queued_objects(self):
+        records = [{'object_id':str(i)} for i in range(8)]
+        tasks = records[2:5]
+        flags = dict(enabled=True, live=False, probe=False)
+        self.assertEqual(idle_objects(records,tasks,**flags),set('01567'))
+        for override in [dict(enabled=False),dict(live=True),dict(probe=True)]:
+            self.assertFalse(idle_objects(records,tasks,**{**flags,**override}))
+        self.assertFalse(idle_objects(records,records,**flags))
+        with self.assertRaises(ValueError):
+            idle_objects(records,[{'object_id':'missing'}],**flags)
+
+    def test_idle_sdf_only_changes_pose_frequency(self):
+        template = Path(get_package_share_directory('franka_gazebo_bringup'))/'models/target_box/model.sdf'
+        for profile in ('cube40','prism60','cylinder40'):
+            record = {'object_id':'idle','spec':definition(profile)}
+            normal = object_model(template,record)
+            idle = object_model(template,record,idle=True)
+            self.assertEqual(idle.find('.//update_frequency').text,'25')
+            self.assertEqual(normal.find('.//update_frequency').text,'100')
+            idle.find('.//update_frequency').text='100'
+            self.assertEqual(ET.tostring(normal),ET.tostring(idle))
+
     def cfg(self):
         legacy = legacy_module()
         return legacy.workcell_layout.shelf_config(legacy.compartment.load_config(get_package_share_directory('fr3_cooperative_control')),dict(legacy.workcell_layout.U_CELL))
