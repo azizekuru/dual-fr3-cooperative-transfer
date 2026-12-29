@@ -4,12 +4,59 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+import os
+import subprocess
+from unittest.mock import patch
 
 
 profile = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'profile_pair.py'))
 
 
 class ProfilePairTest(unittest.TestCase):
+    @patch('subprocess.run')
+    def test_default_graphics_never_probes(self, run):
+        self.assertEqual(profile['graphics_environment'](False), (None, None))
+        run.assert_not_called()
+
+    @patch('subprocess.run')
+    def test_nvidia_scoped_to_child(self, run):
+        renderer = 'D3D12 (NVIDIA GeForce RTX 3050 Laptop GPU)'
+        run.return_value = subprocess.CompletedProcess([], 0, f'    Accelerated: yes\nOpenGL renderer string: {renderer}\n')
+        before = os.environ.copy()
+        child, detected = profile['graphics_environment'](True)
+        self.assertEqual(os.environ.copy(), before)
+        self.assertEqual(detected, renderer)
+        self.assertEqual(child['GALLIUM_DRIVER'], 'd3d12')
+        self.assertEqual(child['MESA_D3D12_DEFAULT_ADAPTER_NAME'], 'NVIDIA')
+        self.assertEqual(child.get('LC_ALL'), before.get('LC_ALL'))
+
+    @patch('subprocess.run')
+    def test_graphics_probe_failures(self, run):
+        output = 'Accelerated: yes\nOpenGL renderer string: D3D12 (NVIDIA)'
+        run.side_effect = [FileNotFoundError(), subprocess.TimeoutExpired('glxinfo', 8),
+                           subprocess.CompletedProcess([], 1, output),
+                           subprocess.CompletedProcess([], 0, output.replace('yes', 'no')),
+                           subprocess.CompletedProcess([], 0, output.replace('NVIDIA', 'Intel'))]
+        with patch.dict(os.environ, GALLIUM_DRIVER='d3d12', MESA_D3D12_DEFAULT_ADAPTER_NAME='NVIDIA'):
+            for _ in range(5):
+                child, renderer = profile['graphics_environment'](True)
+                self.assertIsNone(renderer)
+                self.assertNotIn('GALLIUM_DRIVER', child)
+                self.assertNotIn('MESA_D3D12_DEFAULT_ADAPTER_NAME', child)
+                self.assertEqual(os.environ['GALLIUM_DRIVER'], 'd3d12')
+
+    def test_phase_rates_need_ordered_complete_clock_data(self):
+        rates = profile['phase_rates']
+        events = [dict(event='QUEUE SCENE VERIFIED:', monotonic_s='2', sim_s='1')]
+        for i in range(3):
+            events.append(dict(event=f'[queue_right_{i}]: PRISM OBJECT BINDING:',
+                               monotonic_s=str(4+2*i), sim_s=str(2+i)))
+        events.append(dict(event='QUEUE SCENE VERIFIED:', monotonic_s='12', sim_s='5'))
+        self.assertEqual([p['rtf'] for p in rates(events, 3)], [.5, .5, .5, .25])
+        self.assertEqual(rates(events[:-1], 3), [])
+        events[2]['sim_s'] = '0'
+        self.assertEqual(rates(events, 3), [])
+
     def test_trio_checks_both_transitions_and_actual_overlap(self):
         routes = profile['pair_routes'](trio=True)
         self.assertEqual([r[0] for r in routes], ['prism', 'cylinder', 'cube'])

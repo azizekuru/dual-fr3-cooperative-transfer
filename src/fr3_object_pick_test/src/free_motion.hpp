@@ -6,19 +6,31 @@
 namespace prism_test {
 struct CarryLimits {
   bool faster=false;
+  bool stage2=false, stage3=false, scale10=false;
+  double transitScale() const {return stage3 ? .12 : scale10 ? .10 : stage2 ? .08 : .06;}
+  bool customTransit() const {return stage2 || scale10 || stage3;}
 
   void configure(const rclcpp::Node::SharedPtr & node) {
     if(!node->has_parameter("faster_carry"))
       node->declare_parameter("faster_carry",false);
     faster=node->get_parameter("faster_carry").as_bool();
+    if(!node->has_parameter("carry_stage3"))
+      node->declare_parameter("carry_stage3",false);
+    stage3=node->get_parameter("carry_stage3").as_bool();
+    stage2=node->has_parameter("carry_stage2") && node->get_parameter("carry_stage2").as_bool();
+    scale10=node->has_parameter("carry_scale_10") && node->get_parameter("carry_scale_10").as_bool();
+    if(scale10) RCLCPP_INFO(node->get_logger(),"CARRY SCALE 10: scale=0.100 linear=0.25 angular=0.65");
+    if(stage2) RCLCPP_INFO(node->get_logger(),"CARRY STAGE 2: scale=0.080 linear=0.25 angular=0.65");
+    if(stage3) RCLCPP_INFO(node->get_logger(),"CARRY STAGE 3: scale=0.120 linear=0.30 angular=0.80");
   }
 
   template<class Motion, class Trajectory>
   void apply(Motion & motion,Trajectory & trajectory,bool transit,const char * label) const {
     // Set both bounds on every path, including the fine approach after transit.
-    const bool boost=faster && transit;
-    motion.setCarryLinearLimit(boost ? .15 : .10);
-    motion.limitTcpAngularSpeed(trajectory,boost ? .40 : .30,label);
+    const double linear=stage3 ? .30 : (stage2 || scale10) ? .25 : faster ? .15 : .10;
+    const double angular=stage3 ? .80 : (stage2 || scale10) ? .65 : faster ? .40 : .30;
+    motion.setCarryLinearLimit(transit ? linear : .10);
+    motion.limitTcpAngularSpeed(trajectory,transit ? angular : .30,label);
   }
 };
 

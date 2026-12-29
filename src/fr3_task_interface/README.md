@@ -421,17 +421,53 @@ Sağ kol son küpü tek başına yerleştirir. `summary.json` içinde
 yeniden incelemek için aynı betiğe `--summarize log/pair_profile_...`
 ile koşu dizinini verin.
 
-### Eşzamanlı kavrama girişi
+### Gazebo taşıma hızı deneyi
 
-İki kolun boş tutucularla nesnelere yaklaştığı adımda normal zamanlama
+Üç nesneli komutta `--faster-carry` yerine `--carry-stage2`, `--carry-scale-10` veya
+`--carry-stage3` kullanın. Aynı anda tek profil seçilir. Üçüncü aşamada
+ilk deneme prizmayı r4c2'ye bırakmadan önce diklik kontrolünde durdu.
+`--speed-stage1` boş kol hareketleri
+için açık kalabilir. Standart denemeye dönmek için yalnızca taşıma
+seçeneğini geri değiştirin.
+
+| Taşıma profili | Yörünge hız ve ivme ölçeği | Doğrusal üst sınır | Açısal üst sınır |
+| --- | ---: | ---: | ---: |
+| `--speed-stage1 --faster-carry` | 0,06 | 0,15 m/s | 0,40 rad/s |
+| `--speed-stage1 --carry-stage2` | 0,08 | 0,25 m/s | 0,65 rad/s |
+| `--speed-stage1 --carry-scale-10` | 0,10 | 0,25 m/s | 0,65 rad/s |
+| `--speed-stage1 --carry-stage3` | 0,12 | 0,30 m/s | 0,80 rad/s |
+
+`summary.json` içindeki `phase_rates` ilk ve son sahne doğrulaması
+arasındaki süreyi sağ kolun her görevde nesne takibine başladığı
+anlardan böler. Geçişler planlamayı ve beklemeleri de içerir.
+Her bölümün RTF değeri simülasyon süresinin geçen süreye oranıdır.
+
+Üst sınırlar planlanan uç nokta hızını kısıtlar. Eşzamanlı yürütmede
+iki kolun süreleri eşitlenirken hareket daha da yavaşlayabilir. Yeni
+ayar masa ve raf taşımasında uygulanır. Kavrama girişi, ilk kaldırma,
+rafa sokma ve bırakma ayarları korunur. Bu deney yalnızca Gazebo içindir.
+
+### WSLg üzerinde isteğe bağlı NVIDIA seçimi
+
+`profile_pair.py` komutunda `--gui --nvidia` kullanıldığında önce
+`glxinfo -B` ile hızlandırılmış NVIDIA D3D12 desteği aranır. Başarılıysa
+ayarlar yalnızca başlatılan görev ve alt süreçlerinde geçerlidir.
+Kontrol başarısız olursa uyarı verilir ve görev varsayılan grafik
+ayarlarıyla başlatılır. `--nvidia` olmadan grafik ortamı aynen korunur
+ve glxinfo gerekmez. `profile.json` içindeki `nvidia_probe_renderer`
+ön kontrolün sonucudur. Gazebo'nun GPU kullanımını ölçmez.
+
+### Kavrama girişinde zamanlama
+
+Tek başına veya eşzamanlı çalışan kol boş tutucuyla yaklaşırken zamanlama
 başarısız olursa sistem yolun her 8., 4. ve 2. noktasını alarak sırayla
 yeniden dener. Başlangıç ve bitiş noktaları korunur. Eklem sıçraması,
 doğrusal yoldan sapma ve çarpışma kontrollerini geçemeyen aday elenir.
 Hiçbiri geçmezse mevcut parçalı zamanlama kullanılır.
 
 Gazebo'da bu durumu sınamak için yukarıdaki ölçüm komutunun başına
-`FR3_TEST_ENTRY_RECOVERY=1` ekleyin. Bu tanılama, iki kolun eşzamanlı
-kavrama girişinde ilk zamanlama hesabını atlar. Normal hız ölçümlerinde
+`FR3_TEST_ENTRY_RECOVERY=1` ekleyin. Bu tanılama her iki kolun bağımsız
+ve eşzamanlı kavrama girişlerinde ilk hesabı atlar. Normal hız ölçümlerinde
 bu değişkeni kullanmayın. `ENTRY TIMING RECOVERED` yeni hesabın kabul
 edildiğini, `PRISM TIMING FALLBACK` parçalı yönteme geçildiğini gösterir.
 Rapor bu olayları sol ve sağ kol için ayrı sayar.

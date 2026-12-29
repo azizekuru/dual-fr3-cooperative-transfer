@@ -238,7 +238,7 @@ class Test {
   }
   robot_trajectory::RobotTrajectory path(const Scene & s,const Pose & end,double scale,
     bool execution=false,HeldPath kind=HeldPath::vertical_lift,double * minimum_margin=nullptr,
-    bool paired_entry=false) {
+    bool grasp_entry=false) {
     std::vector<moveit::core::RobotStatePtr> points;
     require(motion_.checkedFinePath(*s,s->getCurrentState(),end,points,.05,true),
       "Prism collision-checked fine path rejected");
@@ -326,10 +326,10 @@ class Test {
         RCLCPP_INFO(n_->get_logger(),"LEFT TABLE REDUCED TIMING FALLBACK: %s",error.what());
       }
     }
-    const bool diagnostic=paired_entry && prism_test::exerciseEntryRecovery();
+    const bool diagnostic=grasp_entry && prism_test::exerciseEntryRecovery();
     if(diagnostic) RCLCPP_WARN(n_->get_logger(),"ENTRY TIMING TEST: simulating timing failure");
     if(!reduced && (forced || diagnostic || !motion_.timeWithRetry(t,scale,true)) &&
-       (forced || !paired_entry || !prism_test::recoverEntryTiming(motion_,raw,t,scale,validate,n_->get_logger()))) {
+       (forced || !grasp_entry || !prism_test::recoverEntryTiming(motion_,raw,t,scale,validate,n_->get_logger()))) {
       RCLCPP_WARN(n_->get_logger(),"PRISM TIMING FALLBACK: %s (%s)",
         forced ? "forced diagnostic" : "TOTG retries exhausted",
         kind==HeldPath::table_carry ? "table carry" : (kind==HeldPath::shelf_exit ? "shelf exit" :
@@ -474,15 +474,15 @@ class Test {
     raised.z()=carry_target_.z();
     size_t rise_points=0;
     if(!staged_ || std::abs(raised.z()-body->getGlobalCollisionBodyTransforms().front().translation().z())>.001) {
-      auto rise=path(carry,boxTarget(carry->getCurrentState(),raised),.06,false,HeldPath::table_carry,&margin);
+      auto rise=path(carry,boxTarget(carry->getCurrentState(),raised),carry_limits_.transitScale(),false,HeldPath::table_carry,&margin);
       rise_points=rise.getWayPointCount();
       carry->setCurrentState(rise.getLastWayPoint());
     }
     if(pipeline_ && !staged_) {
-      auto approach=path(carry,boxTarget(carry->getCurrentState(),stop_),.06,false,HeldPath::table_carry,&margin);
+      auto approach=path(carry,boxTarget(carry->getCurrentState(),stop_),carry_limits_.transitScale(),false,HeldPath::table_carry,&margin);
       carry->setCurrentState(approach.getLastWayPoint());
     }
-    auto across=path(carry,boxTarget(carry->getCurrentState(),carry_target_),.06,false,HeldPath::table_carry,&margin);
+    auto across=path(carry,boxTarget(carry->getCurrentState(),carry_target_),carry_limits_.transitScale(),false,HeldPath::table_carry,&margin);
     if(check_placement) {
       carry->setCurrentState(across.getLastWayPoint());
       bool qualified=false;
@@ -757,7 +757,7 @@ public:
       });
     } else motion_.executePlan(fc::PlanOptions{},nullptr);
     motion_.waitAt(&pre,.001,.01);
-    auto entry=path(scene(),pick,.03,true,HeldPath::vertical_lift,nullptr,paired_.enabled());
+    auto entry=path(scene(),pick,.03,true,HeldPath::vertical_lift,nullptr,/*grasp_entry=*/true);
     execute(entry,false,paired_.enabled());motion_.waitAt(&pick,.0005,.003);
     const auto before=tracker_.stable();require((fc::point(before)-fc::point(initial_)).norm()<.001,"Prism moved before closure");
     hand_.command(true,-1,dims_.x());RCLCPP_INFO(n_->get_logger(),"PRISM POST CLOSE: checking stable physical pose");const auto grasped=tracker_.stable();
@@ -814,7 +814,7 @@ public:
       for(const auto & point:{high,stop_}) {
         auto snapshot=scene();
         auto goal=boxTarget(snapshot->getCurrentState(),point);
-        auto leg=path(snapshot,goal,.06,true,HeldPath::table_carry);
+        auto leg=path(snapshot,goal,carry_limits_.transitScale(),true,HeldPath::table_carry);
         execute(leg,true,true);motion_.waitAt(&goal,.001,.003);
         monitor();
         require((fc::point(tracker_.stable())-point).norm()<.003,"Pipeline carry endpoint error");
@@ -833,13 +833,13 @@ public:
     raised.z()=carry_target_.z();
     RCLCPP_INFO(n_->get_logger(),"PRISM TABLE RAISE START: outside rack; target center z=%.4f",raised.z());
     auto carry_scene=scene();Pose raise_pose=boxTarget(carry_scene->getCurrentState(),raised);
-    auto rise_path=path(carry_scene,raise_pose,.06,true,HeldPath::table_carry);
+    auto rise_path=path(carry_scene,raise_pose,carry_limits_.transitScale(),true,HeldPath::table_carry);
     execute(rise_path,true);motion_.waitAt(&raise_pose,.001,.003);
     }
     auto carry_scene=scene();Pose arrival=boxTarget(carry_scene->getCurrentState(),carry_target_);
     RCLCPP_INFO(n_->get_logger(),"PRISM TABLE CARRY START: desired center=(%.4f, %.4f, %.4f)",carry_target_.x(),carry_target_.y(),carry_target_.z());
     const auto table_plan_start=Wall::now();
-    auto across=path(carry_scene,arrival,.06,true,HeldPath::table_carry);
+    auto across=path(carry_scene,arrival,carry_limits_.transitScale(),true,HeldPath::table_carry);
     RCLCPP_INFO(n_->get_logger(),"LEFT TABLE CARRY PLAN TIMING: wall=%.3f s",
       std::chrono::duration<double>(Wall::now()-table_plan_start).count());
     execute(across,true,early_table_);motion_.waitAt(&arrival,.001,.003);hold();

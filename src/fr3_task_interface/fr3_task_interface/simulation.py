@@ -88,7 +88,10 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
                  faster_shelf_transit=False,
                  reduce_shelf_timing_points=False, faster_free_motion=False, verify='full',
                  speed_stage1=False, faster_carry=False, direct_cube=False, direct_cylinder=False,
-                 paired_direct=False, direct_prism=False):
+                 paired_direct=False, direct_prism=False, carry_stage3=False, carry_stage2=False,
+                 carry_scale_10=False):
+    if sum((faster_carry, carry_stage2, carry_stage3, carry_scale_10)) > 1:
+        raise InventoryError('Tek bir taşıma profili seçin.')
     if paired_direct and not (pipeline and (direct_cube or direct_cylinder or direct_prism)):
         raise InventoryError('Eşzamanlı doğrudan rota için pipeline ve nesne seçimi gerekiyor.')
     if verify not in ('full', 'fast'):
@@ -143,6 +146,9 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
         *(['faster_free_motion:=true'] if faster_free_motion else []),
         *(['speed_stage1:=true'] if speed_stage1 else []),
         *(['faster_carry:=true'] if faster_carry else []),
+        *(['carry_stage3:=true'] if carry_stage3 else []),
+        *(['carry_stage2:=true'] if carry_stage2 else []),
+        *(['carry_scale_10:=true'] if carry_scale_10 else []),
         *(['direct_cube:=true'] if direct_cube else []),
         *(['direct_cylinder:=true'] if direct_cylinder else []),
         *(['direct_prism:=true'] if direct_prism else []),
@@ -166,6 +172,9 @@ def run_prepared(store, task_id=None, *, headless=False, reuse_shelf_route=False
                 status.get('faster_free_motion', False) is not faster_free_motion or
                 status.get('speed_stage1', False) is not speed_stage1 or
                 status.get('faster_carry', False) is not faster_carry or
+                status.get('carry_stage3', False) is not carry_stage3 or
+                status.get('carry_stage2', False) is not carry_stage2 or
+                status.get('carry_scale_10', False) is not carry_scale_10 or
                 status.get('direct_cube', False) is not direct_cube or
                 status.get('direct_cylinder', False) is not direct_cylinder or
                 status.get('direct_prism', False) is not direct_prism or

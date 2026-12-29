@@ -127,7 +127,9 @@ class RightPick {
   double min_table_bottom_=std::numeric_limits<double>::infinity();
   void carryGeometry(const Eigen::Isometry3d & tf,bool physical=false) {
     const Eigen::Vector3d half=prism_test::halfExtents(tf.linear(),dims_,cylinder_);
-    require(tf.linear()(2,2)>std::cos(physical ? .05236 : .003),"Right carried prism not upright");
+    require(tf.linear()(2,2)>std::cos(physical ? .05236 : .003),
+            physical ? "Right carried prism not upright (Gazebo pose)" :
+                       "Right carried prism not upright (planned pose)");
     require((probing_ && !physical) || (seating_ && tf.translation().y()<shelf_front_+.034) || (physical && entering_ && tf.translation().y()<shelf_front_+.034) || tf.translation().y()+half.y()<shelf_front_-(physical ? .01 : .03),"Right prism entered shelf before qualified insertion");
     if(seating_) {
       require((tf.translation()-seat_goal_).head<2>().norm()<.003 &&
@@ -273,7 +275,7 @@ class RightPick {
     }
     return false;
   }
-  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool paired_entry=false) {
+  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false) {
     if(searchMode()) {
       auto start=s->getCurrentState();start.zeroVelocities();start.zeroAccelerations();s->setCurrentState(start);
     }
@@ -284,10 +286,10 @@ class RightPick {
     const robot_trajectory::RobotTrajectory raw(t,true);
     const bool reduced=reduce_shelf_timing_points_ && straight_transit && carry_path &&
       tryShelfTiming(motion,s,target,scale,raw,t);
-    const bool diagnostic=paired_entry && prism_test::exerciseEntryRecovery();
+    const bool diagnostic=grasp_entry && prism_test::exerciseEntryRecovery();
     if(diagnostic) RCLCPP_WARN(n_->get_logger(),"ENTRY TIMING TEST: simulating timing failure");
     const bool timed=reduced || (!diagnostic && motion.timeWithRetry(t,scale,true)) ||
-      (paired_entry && prism_test::recoverEntryTiming(motion,raw,t,scale,
+      (grasp_entry && prism_test::recoverEntryTiming(motion,raw,t,scale,
         [&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);},n_->get_logger()));
     // Only the empty 80 mm parking lift has this simulation-time budget.
     constexpr double park_budget_s=30.;
@@ -698,7 +700,7 @@ class RightPick {
           require(right_.scene().applyCollisionObject(object(initial_)),"Could not restore exact prism");
           moved=true;execute(right_,plan.trajectory,false,paired_.enabled());right_.waitAt(&pre,.001,.003);
           right_.setBoxCollisions({{names_.left_finger,true},{names_.right_finger,true}});
-          auto entry=path(right_,scene(right_),pick,.03,false,false,false,false,paired_.enabled());
+          auto entry=path(right_,scene(right_),pick,.03,false,false,false,false,/*grasp_entry=*/true);
           execute(right_,entry,false,paired_.enabled());right_.waitAt(&pick,.0005,.003);
           return;
         }catch(const std::exception & e) {
@@ -747,7 +749,8 @@ public:
     if(!n->has_parameter("reuse_checked_shelf_route")) n->declare_parameter("reuse_checked_shelf_route",false);
     reuse_checked_shelf_route_=n->get_parameter("reuse_checked_shelf_route").as_bool();
     if(!n_->has_parameter("faster_shelf_transit")) n_->declare_parameter("faster_shelf_transit",false);
-    shelf_transit_scale_=prism_test::speedStage1(n_) ? .06 :
+    carry_limits_.configure(n_);
+    shelf_transit_scale_=(carry_limits_.customTransit() || prism_test::speedStage1(n_)) ? carry_limits_.transitScale() :
       (n_->get_parameter("faster_shelf_transit").as_bool() ? .045 : .03);
     RCLCPP_INFO(n_->get_logger(),"SHELF TRANSIT: scale=%.3f lift=0.030 insertion=0.030",shelf_transit_scale_);
     if(!n_->has_parameter("reduce_shelf_timing_points")) n_->declare_parameter("reduce_shelf_timing_points",false);
@@ -801,7 +804,6 @@ public:
       FR3_CORE_REVISION,cylinder_ ? "CYLINDER" : "BOX",dims_.x()*1000,dims_.y()*1000,dims_.z()*1000);
     require(fc::waitForControllers(n_,{"arm_1_controller","arm_2_controller","right_gripper_controller","right_gripper_finger2_controller"},90s),"Right pickup controllers unavailable");
     right_.connect();left_.connect();
-    carry_limits_.configure(n_);
     right_.setCarryLinearLimit(.10);
     for(fc::ArmMotion * m:{&right_,&left_}) {
       m->group().setEndEffectorLink(m->tcp());m->group().setPoseReferenceFrame("world");m->group().setPlanningTime(10);m->group().setNumPlanningAttempts(3);

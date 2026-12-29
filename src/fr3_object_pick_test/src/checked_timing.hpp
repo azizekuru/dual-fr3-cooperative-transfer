@@ -9,7 +9,7 @@
 namespace prism_test {
 using Validate = std::function<void(const moveit::core::RobotState &)>;
 
-// Gazebo diagnostic: exercise recovery on the two synchronized, empty approaches.
+// Gazebo diagnostic: exercise recovery on empty grasp approaches, including independent ones.
 inline bool exerciseEntryRecovery() {
   const auto value=std::getenv("FR3_TEST_ENTRY_RECOVERY");
   return value && std::string_view(value)=="1";

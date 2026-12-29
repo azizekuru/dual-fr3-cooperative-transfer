@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -30,6 +31,30 @@ def transitions_verified(transitions, task_count):
         if transition['segments'] != list(range(8*i, 8*i+8)):
             return False
     return True
+
+
+def phase_rates(events, task_count):
+    """Use scene checks and right-arm starts to delimit whole transfer phases."""
+    marks = []
+    for row in events:
+        line = row['event']
+        actor = re.search(r'\[queue_right_(\d+)\]: PRISM OBJECT BINDING:', line)
+        if actor or 'QUEUE SCENE VERIFIED:' in line:
+            if not row.get('sim_s'):
+                return []
+            marks.append((int(actor[1]) if actor else None,
+                          float(row['monotonic_s']), float(row['sim_s'])))
+    if [m[0] for m in marks] != [None, *range(task_count), None]:
+        return []
+    phases = []
+    for i, (a, b) in enumerate(zip(marks, marks[1:])):
+        wall, sim = b[1] - a[1], b[2] - a[2]
+        if not (wall > 0 and sim > 0):
+            return []
+        label = ('ilk masaya aktarım' if i == 0 else 'son rafa aktarım'
+                 if i == task_count else f'geçiş {i}→{i+1}')
+        phases.append(dict(label=label, elapsed_s=wall, sim_s=sim, rtf=sim/wall))
+    return phases
 
 
 def summarize(folder):
@@ -114,6 +139,10 @@ def summarize(folder):
                         counts[key] = counts.get(key, 0) + 1
     delta = stats['process_s']-stats['wall_s']
     stats['transitions'] = transitions
+    stats['phase_rates'] = phase_rates(events, len(shapes))
+    for phase in stats['phase_rates']:
+        print(f"{phase['label']} — {phase['elapsed_s']:.1f} s, "
+              f"{phase['sim_s']:.1f} sim s, RTF {phase['rtf']:.3f}")
     stats['transitions_verified'] = transitions_verified(transitions, len(shapes))
     for step in transitions:
         print(f"Sol görev {step['left']} + sağ görev {step['right']} — "
@@ -204,6 +233,30 @@ class Samples:
                     rtf=self.sim_s/self.observed_s if self.observed_s else None)
 
 
+def graphics_environment(requested):
+    """Return child environment and probe result without changing the shell."""
+    if not requested:
+        return None, None
+    default = os.environ.copy()
+    default.pop('GALLIUM_DRIVER', None)
+    default.pop('MESA_D3D12_DEFAULT_ADAPTER_NAME', None)
+    candidate = dict(default, GALLIUM_DRIVER='d3d12', MESA_D3D12_DEFAULT_ADAPTER_NAME='NVIDIA')
+    try:
+        probe = subprocess.run(['glxinfo', '-B'], env=dict(candidate, LC_ALL='C'),
+                               capture_output=True, text=True, errors='replace', timeout=8)
+        renderer = re.search(r'^OpenGL renderer string:[ \t]*(.+)$', probe.stdout, re.I | re.M)
+        if (probe.returncode == 0 and renderer
+                and re.search(r'D3D12.*\bNVIDIA\b', renderer[1], re.I)
+                and re.search(r'^\s*Accelerated:\s*yes\s*$', probe.stdout, re.I | re.M)):
+            print(f'Grafik ön kontrolü — {renderer[1]}', flush=True)
+            return candidate, renderer[1]
+        reason = renderer[1] if renderer else 'NVIDIA hızlandırması doğrulanamadı'
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        reason = str(exc)
+    print(f'Uyarı — {reason}. Varsayılan grafik ayarları kullanılacak.', flush=True)
+    return default, None
+
+
 def main():
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
@@ -212,11 +265,16 @@ def main():
     from sensor_msgs.msg import JointState
     parser = argparse.ArgumentParser()
     parser.add_argument('--gui',action='store_true')
+    parser.add_argument('--nvidia', action='store_true', help='WSLg üzerinde NVIDIA hızlandırmasını dene (--gui ile)')
     parser.add_argument('--faster-shelf-transit',action='store_true')
     parser.add_argument('--reduce-shelf-timing-points',action='store_true')
     parser.add_argument('--faster-free-motion',action='store_true')
     parser.add_argument('--speed-stage1',action='store_true')
-    parser.add_argument('--faster-carry',action='store_true')
+    carry = parser.add_mutually_exclusive_group()
+    carry.add_argument('--faster-carry',action='store_true')
+    carry.add_argument('--carry-stage3',action='store_true')
+    carry.add_argument('--carry-stage2',action='store_true')
+    carry.add_argument('--carry-scale-10',action='store_true')
     parser.add_argument('--direct-cube',action='store_true')
     parser.add_argument('--direct-cylinder',action='store_true')
     parser.add_argument('--direct-prism',action='store_true')
@@ -236,6 +294,9 @@ def main():
         parser.error('--direct-prism için --prism-first veya --trio gerekiyor.')
     if args.paired_direct and not any(getattr(args, 'direct_' + r[0]) for r in routes[:-1]):
         parser.error('Eşzamanlı taşınacak nesnelerden birinin doğrudan rota seçeneğini açın.')
+    if args.nvidia and not args.gui:
+        parser.error('--nvidia için --gui gerekiyor.')
+    child_env, nvidia_renderer = graphics_environment(args.nvidia)
     Path('log').mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir='log',prefix='pair_profile_')).resolve()
     print(folder,flush=True)
@@ -260,6 +321,12 @@ def main():
         command.append('--speed-stage1')
     if args.faster_carry:
         command.append('--faster-carry')
+    if args.carry_stage3:
+        command.append('--carry-stage3')
+    if args.carry_stage2:
+        command.append('--carry-stage2')
+    if args.carry_scale_10:
+        command.append('--carry-scale-10')
     if args.direct_cube:
         command.append('--direct-cube')
     if args.direct_cylinder:
@@ -300,7 +367,8 @@ def main():
     verified = 0
     try:
         with (folder/'run.log').open('w',buffering=1) as log, (folder/'events.csv').open('w',newline='') as events, \
-                subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True) as process:
+                subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,
+                                 env=child_env) as process:
             writer = csv.writer(events)
             writer.writerow(['monotonic_s','wall_s','sim_s','event'])
             for line in process.stdout:
@@ -322,7 +390,8 @@ def main():
         rclpy.shutdown()
     stats = samples.summary()
     stats.update(process_s=time.monotonic()-start,wall_s=time.time()-epoch,gui=args.gui,
-                 scene_checks=verified,exit_code=code)
+                 scene_checks=verified,exit_code=code,nvidia_requested=args.nvidia,
+                 nvidia_probe_renderer=nvidia_renderer)
     reports = list(folder.glob('simulation_runs/*/report.json'))
     report = json.loads(reports[0].read_text()) if len(reports)==1 else {}
     stats.update(result=report.get('status'),queue_s=report.get('elapsed_s'),
@@ -331,6 +400,9 @@ def main():
                  faster_free_motion=report.get('faster_free_motion',False),
                  speed_stage1=report.get('speed_stage1',False),
                  faster_carry=report.get('faster_carry',False),
+                 carry_stage3=report.get('carry_stage3',False),
+                 carry_stage2=report.get('carry_stage2',False),
+                 carry_scale_10=report.get('carry_scale_10',False),
                  direct_cube=report.get('direct_cube',False),
                  direct_cylinder=report.get('direct_cylinder',False),
                  direct_prism=report.get('direct_prism',False),
@@ -347,6 +419,9 @@ def main():
             or stats['faster_free_motion'] != args.faster_free_motion
             or stats['speed_stage1'] != args.speed_stage1
             or stats['faster_carry'] != args.faster_carry
+            or stats['carry_stage3'] != args.carry_stage3
+            or stats['carry_stage2'] != args.carry_stage2
+            or stats['carry_scale_10'] != args.carry_scale_10
             or stats['direct_cube'] != args.direct_cube
             or stats['direct_cylinder'] != args.direct_cylinder
             or stats['direct_prism'] != args.direct_prism

@@ -218,6 +218,34 @@ class StoreAndMenuTest(unittest.TestCase):
                 run_prepared(self.store, paired_direct=True, **kwargs)
         self.assertEqual(original, self.path.read_bytes())
 
+    def test_stage3_request_and_report_match(self):
+        self._run_selected_task(False, False, stage3=True, reported_stage3=True)
+
+    def test_missing_stage3_preserves_inventory(self):
+        self._run_selected_task(False, False, stage3=True)
+
+    def test_reject_conflicting_carry_profiles(self):
+        for opts in (dict(faster_carry=True, carry_stage3=True),
+                     dict(carry_scale_10=True, carry_stage2=True),
+                     dict(carry_scale_10=True, carry_stage3=True),
+                     dict(carry_scale_10=True, faster_carry=True),
+                     dict(faster_carry=True, carry_stage2=True),
+                     dict(carry_stage2=True, carry_stage3=True)):
+            with self.assertRaisesRegex(InventoryError, 'taşıma profili'):
+                run_prepared(self.store, **opts)
+
+    def test_scale10_report_matches(self):
+        self._run_selected_task(False, False, scale10=True, reported_scale10=True)
+
+    def test_missing_scale10_preserves_inventory(self):
+        self._run_selected_task(False, False, scale10=True)
+
+    def test_stage2_report_matches(self):
+        self._run_selected_task(False, False, stage2=True, reported_stage2=True)
+
+    def test_missing_stage2_preserves_inventory(self):
+        self._run_selected_task(False, False, stage2=True)
+
     def test_direct_prism_report_matches_request(self):
         self._run_selected_task(False, False, prism=True, reported_prism=True)
 
@@ -239,7 +267,8 @@ class StoreAndMenuTest(unittest.TestCase):
     def _run_selected_task(self, fast, reported, verify='full', report_mode=None,
                            stage1=False, reported_stage1=False, carry=False, reported_carry=False,
                            direct=False, reported_direct=False, cylinder=False, reported_cylinder=False,
-                           prism=False, reported_prism=False):
+                           prism=False, reported_prism=False, stage3=False, reported_stage3=False,
+                           stage2=False, reported_stage2=False, scale10=False, reported_scale10=False):
         store = StateStore(self.path, initial_profile='mixed')
         other = store.update(lambda inv: inv.prepare('s1r1c2', 's2r3c2'))
         source = 's1r3c1' if prism else 's1r3c2'
@@ -255,6 +284,9 @@ class StoreAndMenuTest(unittest.TestCase):
             self.assertEqual(settings['verify'], verify)
             self.assertEqual(settings.get('speed_stage1'), 'true' if stage1 else None)
             self.assertEqual(settings.get('faster_carry'), 'true' if carry else None)
+            self.assertEqual(settings.get('carry_stage3'), 'true' if stage3 else None)
+            self.assertEqual(settings.get('carry_stage2'), 'true' if stage2 else None)
+            self.assertEqual(settings.get('carry_scale_10'), 'true' if scale10 else None)
             self.assertEqual(settings.get('direct_cube'), 'true' if direct else None)
             self.assertEqual(settings.get('direct_cylinder'), 'true' if cylinder else None)
             self.assertEqual(settings.get('direct_prism'), 'true' if prism else None)
@@ -270,6 +302,9 @@ class StoreAndMenuTest(unittest.TestCase):
                                 **({'verify': report_mode} if report_mode else {}),
                                 **({'speed_stage1': True} if reported_stage1 else {}),
                                 **({'faster_carry': True} if reported_carry else {}),
+                                **({'carry_stage3': True} if reported_stage3 else {}),
+                                **({'carry_stage2': True} if reported_stage2 else {}),
+                                **({'carry_scale_10': True} if reported_scale10 else {}),
                                 **({'direct_cube': True} if reported_direct else {}),
                                 **({'direct_cylinder': True} if reported_cylinder else {}),
                                 **({'direct_prism': True} if reported_prism else {}),
@@ -284,19 +319,22 @@ class StoreAndMenuTest(unittest.TestCase):
         with patch('fr3_task_interface.simulation.launch_simulation', side_effect=launch):
             if (fast != reported or (report_mode or 'full') != verify
                     or stage1 != reported_stage1 or carry != reported_carry or direct != reported_direct
-                    or cylinder != reported_cylinder or prism != reported_prism):
+                    or cylinder != reported_cylinder or prism != reported_prism or stage3 != reported_stage3
+                    or stage2 != reported_stage2 or scale10 != reported_scale10):
                 original = self.path.read_bytes()
                 with self.assertRaisesRegex(InventoryError, 'Başarı doğrulanamadı'):
                     run_prepared(store, selected['id'], headless=True, reuse_shelf_route=True,
                                  reduce_table_timing_points=True, faster_free_motion=fast, verify=verify,
                                  speed_stage1=stage1, faster_carry=carry, direct_cube=direct, direct_cylinder=cylinder,
-                                 direct_prism=prism)
+                                 direct_prism=prism, carry_stage3=stage3, carry_stage2=stage2,
+                                 carry_scale_10=scale10)
                 self.assertEqual(original, self.path.read_bytes())
                 return
             run_prepared(store, selected['id'], headless=True, reuse_shelf_route=True,
                          reduce_table_timing_points=True, faster_free_motion=fast, verify=verify,
                          speed_stage1=stage1, faster_carry=carry, direct_cube=direct, direct_cylinder=cylinder,
-                         direct_prism=prism)
+                         direct_prism=prism, carry_stage3=stage3, carry_stage2=stage2,
+                         carry_scale_10=scale10)
         result = store.read().data
         self.assertEqual(result['cells'][source]['state'], 'empty')
         self.assertEqual(result['cells']['s2r3c1']['object_id'], selected['object_id'])

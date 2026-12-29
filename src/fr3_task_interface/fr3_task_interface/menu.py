@@ -172,7 +172,14 @@ def main(argv=None):
                         help='--run-all ile bağımsız silindir taşımasında doğrudan raf yaklaşımını dene')
     parser.add_argument('--direct-cube', action='store_true',
                         help='--run-all ile bağımsız küp taşımasında doğrudan raf yaklaşımını dene')
-    parser.add_argument('--faster-carry', action='store_true',
+    carry = parser.add_mutually_exclusive_group()
+    carry.add_argument('--carry-scale-10', action='store_true',
+                       help='Gazebo taşıma ölçeği 0,10 ve sınırlar 0,25 m/s, 0,65 rad/s')
+    carry.add_argument('--carry-stage2', action='store_true',
+                       help='Gazebo taşıma ölçeği 0,08 ve sınırlar 0,25 m/s, 0,65 rad/s')
+    carry.add_argument('--carry-stage3', action='store_true',
+                       help='Gazebo taşıma ölçeği 0,12 ve sınırlar 0,30 m/s, 0,80 rad/s')
+    carry.add_argument('--faster-carry', action='store_true',
                         help='--run-all ile taşıma sınırlarını 0,15 m/s ve 0,40 rad/s yap')
     parser.add_argument('--speed-stage1', action='store_true',
                         help='--run-all ile boş kol hız/ivme ölçeği %%45/%%30, raf taşıma ölçeği %%6')
@@ -204,6 +211,12 @@ def main(argv=None):
         parser.error('--direct-cylinder için --run-all gerekiyor.')
     if args.faster_carry and not args.run_all:
         parser.error('--faster-carry için --run-all gerekiyor.')
+    if args.carry_stage3 and not args.run_all:
+        parser.error('--carry-stage3 için --run-all gerekiyor.')
+    if args.carry_stage2 and not args.run_all:
+        parser.error('--carry-stage2 için --run-all gerekiyor.')
+    if args.carry_scale_10 and not args.run_all:
+        parser.error('--carry-scale-10 için --run-all gerekiyor.')
     if args.speed_stage1 and not args.run_all:
         parser.error('--speed-stage1 için --run-all gerekiyor.')
     if args.faster_free_motion and not args.run_all:
@@ -243,6 +256,9 @@ def main(argv=None):
                          reduce_shelf_timing_points=args.reduce_shelf_timing_points,
                          faster_free_motion=args.faster_free_motion, verify=args.verify,
                          speed_stage1=args.speed_stage1, faster_carry=args.faster_carry,
+                         carry_stage3=args.carry_stage3,
+                         carry_stage2=args.carry_stage2,
+                         carry_scale_10=args.carry_scale_10,
                          direct_cube=args.direct_cube, direct_cylinder=args.direct_cylinder,
                          paired_direct=args.paired_direct, direct_prism=args.direct_prism)
         else:

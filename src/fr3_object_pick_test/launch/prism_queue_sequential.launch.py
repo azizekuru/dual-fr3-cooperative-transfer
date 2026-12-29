@@ -42,6 +42,11 @@ def setup(context):
     faster_free = LaunchConfiguration('faster_free_motion').perform(context) == 'true'
     speed_stage1 = LaunchConfiguration('speed_stage1').perform(context) == 'true'
     faster_carry = LaunchConfiguration('faster_carry').perform(context) == 'true'
+    carry_stage3 = LaunchConfiguration('carry_stage3').perform(context) == 'true'
+    carry_stage2 = LaunchConfiguration('carry_stage2').perform(context) == 'true'
+    carry_scale_10 = LaunchConfiguration('carry_scale_10').perform(context) == 'true'
+    if sum((carry_stage2, carry_stage3, faster_carry, carry_scale_10)) > 1:
+        raise ValueError('Select only one carry profile')
     direct_cube = LaunchConfiguration('direct_cube').perform(context) == 'true'
     direct_cylinder = LaunchConfiguration('direct_cylinder').perform(context) == 'true'
     direct_prism = LaunchConfiguration('direct_prism').perform(context) == 'true'
@@ -99,6 +104,9 @@ def setup(context):
     status['faster_free_motion'] = faster_free
     status['speed_stage1'] = speed_stage1
     status['faster_carry'] = faster_carry
+    status['carry_stage3'] = carry_stage3
+    status['carry_stage2'] = carry_stage2
+    status['carry_scale_10'] = carry_scale_10
     status['direct_cube'] = direct_cube
     status['direct_cylinder'] = direct_cylinder
     status['direct_prism'] = direct_prism
@@ -196,7 +204,9 @@ def setup(context):
             forecast = {'previous_object': previous['object_id'], 'previous_destination': destination}
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
-                            'speed_stage1': speed_stage1, 'faster_carry': faster_carry}]
+                            'speed_stage1': speed_stage1, 'faster_carry': faster_carry,
+                            'carry_stage2': carry_stage2, 'carry_stage3': carry_stage3,
+                            'carry_scale_10': carry_scale_10}]
         if pipeline and paired_left:
             # Use the same height-dependent targets as the left motion node.
             carry = next(p for p in params if isinstance(p,dict) and 'carry_target' in p)
@@ -447,6 +457,9 @@ def generate_launch_description():
         DeclareLaunchArgument('faster_free_motion',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('speed_stage1',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('faster_carry',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('carry_stage3',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('carry_stage2',default_value='false',choices=['true','false']),
+        DeclareLaunchArgument('carry_scale_10',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('direct_cube',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('direct_cylinder',default_value='false',choices=['true','false']),
         DeclareLaunchArgument('direct_prism',default_value='false',choices=['true','false']),
