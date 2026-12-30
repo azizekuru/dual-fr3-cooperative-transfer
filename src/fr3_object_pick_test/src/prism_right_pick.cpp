@@ -127,7 +127,12 @@ class RightPick {
   double retreat_scale_=.03;
   bool reduce_shelf_timing_points_=false;
   bool reduce_wrist_timing_=false;
+  bool reduce_turn_timing_=false;
   using ShelfRoute=std::array<std::optional<moveit_msgs::msg::RobotTrajectory>,6>;
+  struct TransitPreview {
+    ShelfRoute legs{};
+    double fraction;
+  };
   bool searchMode() const {return stage_=="shelf_search" || stage_=="shelf_entry" || stage_=="shelf_place";}
   std::unique_ptr<fc::ContactMonitor> shelf_contacts_;
   bool seating_=false,released_=false;
@@ -234,7 +239,7 @@ class RightPick {
   // and reject any result that leaves the original Cartesian path.
   bool tryShelfTiming(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,
                       const robot_trajectory::RobotTrajectory & raw,robot_trajectory::RobotTrajectory & t,
-                      bool wrist) {
+                      bool wrist,bool turn) {
     if(raw.getWayPointCount()<9) return false;
     const Eigen::Vector3d start=raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).translation();
     const Eigen::Vector3d direction=fc::point(target)-start;
@@ -244,8 +249,9 @@ class RightPick {
     const double arc=orientation.angularDistance(end_orientation);
     const bool quarter_turn=raw.getWayPointCount()>=512 && direction.norm()<.01 &&
       std::abs(arc-M_PI/2)<.003;
-    if(wrist ? quarter_turn : (direction.norm()>.30 && (direct_route_ || arc<.0001))) {
-      const char * label=wrist ? "RIGHT WRIST" : "RIGHT SHELF";
+    const bool travel=direction.norm()>(turn ? .25 : .30) && (direct_route_ || arc<.0001);
+    if(wrist ? quarter_turn : travel) {
+      const char * label=wrist ? "RIGHT WRIST" : turn ? "RIGHT TURN" : "RIGHT SHELF";
       const auto started=Wall::now();
       robot_trajectory::RobotTrajectory candidate(raw.getRobotModel(),names_.group);
       const size_t last=raw.getWayPointCount()-1;
@@ -293,7 +299,7 @@ class RightPick {
     }
     return false;
   }
-  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false,bool wrist_probe=false) {
+  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false,bool wrist_probe=false,bool turn=false) {
     if(searchMode()) {
       auto start=s->getCurrentState();start.zeroVelocities();start.zeroAccelerations();s->setCurrentState(start);
     }
@@ -314,8 +320,8 @@ class RightPick {
     }
     profile.prepared=prism_test::RouteProfile::Clock::now();
     const bool wrist=reduce_wrist_timing_ && wrist_probe;
-    const bool reduced=carry_path && (wrist || (reduce_shelf_timing_points_ && straight_transit)) &&
-      tryShelfTiming(motion,s,target,scale,raw,t,wrist);
+    const bool reduced=carry_path && (wrist || (reduce_shelf_timing_points_ && (straight_transit || turn))) &&
+      tryShelfTiming(motion,s,target,scale,raw,t,wrist,turn);
     if(compact_routes_ && !reduced) {
       const auto before=prism_test::RouteProfile::Clock::now();
       t=robot_trajectory::RobotTrajectory(raw,true);
@@ -473,6 +479,11 @@ class RightPick {
     require((fc::point(measured)-attached.translation()).norm()<.001 &&
       fc::rotation(measured).angularDistance(Eigen::Quaterniond(attached.rotation()))<.003,
       "Measured held object pose differs from the planning attachment");
+    return checkShelfGeometry(s,saved,goal);
+  }
+  robot_trajectory::RobotTrajectory checkShelfGeometry(const Scene & s,
+    const moveit_msgs::msg::RobotTrajectory & saved,const Pose & goal) {
+    const auto & start=s->getCurrentState();
     robot_trajectory::RobotTrajectory leg(start.getRobotModel(),names_.group);
     leg.setRobotTrajectoryMsg(start,saved);
     require(leg.getWayPointCount()>1,"Saved shelf trajectory is empty");
@@ -522,7 +533,11 @@ class RightPick {
     s->setCurrentState(*points.back());
   }
   void searchRoute(const Scene & s,double height,double turn_x,double turn_y,double front_y,double yaw,
-    bool run=false,ShelfRoute * saved=nullptr,bool screen=false,bool direct=false,double turn_fraction=-1.) {
+    bool run=false,ShelfRoute * saved=nullptr,bool screen=false,bool direct=false,double turn_fraction=-1.,
+    bool stop_before_entry=false,const TransitPreview * preview=nullptr) {
+    require(!stop_before_entry || (direct && !run && !preview),"Preview must not execute");
+    require(!preview || (!run && direct && !screen && saved && !stop_before_entry &&
+      preview->fraction==turn_fraction),"Preview can only seed the matching rehearsal");
     require(!screen || (!run && !saved),"Screening cannot execute or cache motion");
     require(!direct || (direct_route_ && (!paired_.enabled() || (pipeline_ && turn_fraction>=0.))),
             "Direct paired transfer requires both transit legs");
@@ -546,6 +561,14 @@ class RightPick {
       if(screen) {screenLeg(s,target,leg_index);return;}
       const auto plan_start=Wall::now();
       std::optional<robot_trajectory::RobotTrajectory> checked;
+      if(preview && (leg_index==1 || leg_index==3 || leg_index==4) && preview->legs[leg_index]) {
+        try {
+          checked=checkShelfGeometry(s,*preview->legs[leg_index],target);
+          RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW CHECKED: leg=%zu",leg_index+1);
+        } catch(const std::exception & e) {
+          RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW REPLAN: leg=%zu (%s)",leg_index+1,e.what());
+        }
+      }
       if(run && saved && (*saved)[leg_index]) {
         try {
           checked=revalidateShelfLeg(s,*(*saved)[leg_index],target);
@@ -561,7 +584,8 @@ class RightPick {
       const bool straight=leg_index==3 || leg_index==4;
       // Only the unsaved standard-route rehearsal has a stationary wrist turn.
       const bool wrist_probe=!run && !saved && !direct && leg_index==2;
-      auto leg=checked ? std::move(*checked) : path(right_,s,target,scale,true,false,straight,transit,false,wrist_probe);
+      const bool turn_timing=reduce_turn_timing_ && leg_index==1;
+      auto leg=checked ? std::move(*checked) : path(right_,s,target,scale,true,false,straight,transit,false,wrist_probe,turn_timing);
       if(run) {
         const double plan_wall=std::chrono::duration<double>(Wall::now()-plan_start).count();
         RCLCPP_INFO(n_->get_logger(),"PRISM ENTRY LEG: center=(%.4f,%.4f,%.4f) yaw=%.0f",center.x(),center.y(),center.z(),angle*180/M_PI);
@@ -587,9 +611,29 @@ class RightPick {
       advance(turn);advance(turn,yaw);advance(front);
     }
     advance(low);
+    if(stop_before_entry) return;
     auto inside=low;inside.y()=shelf_front_+.03;
     probing_=true;
     try {if(run) entering_=true;advance(inside);probing_=false;}catch(...) {probing_=false;throw;}
+  }
+  // The lift monitor alone reads live feedback. The worker only rehearses
+  // on its own snapshot and never enters the insertion or placement modes.
+  std::optional<TransitPreview> previewTransit(const Scene & predicted) {
+    const auto begin=Wall::now();
+    const auto r=selected_route_;
+    for(double fraction:{-1.,.5,.75,1.,.25,0.}) {
+      if(paired_.enabled() && fraction<0.) continue;
+      try {
+        searchRoute(predicted->diff(),r[0],r[1],r[2],r[3],r[4],false,nullptr,true,true,fraction,true);
+      } catch(const std::exception &) { continue; }
+      TransitPreview draft{};
+      draft.fraction=fraction;
+      searchRoute(predicted,r[0],r[1],r[2],r[3],r[4],false,&draft.legs,false,true,fraction,true);
+      RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW READY: fraction=%.2f wall=%.3f s",fraction,
+        std::chrono::duration<double>(Wall::now()-begin).count());
+      return draft;
+    }
+    return std::nullopt;
   }
   void probeInsertion() {
     // Read-only rehearsal: never execute these candidate trajectories.
@@ -790,6 +834,7 @@ public:
     if(!n_->has_parameter("faster_shelf_transit")) n_->declare_parameter("faster_shelf_transit",false);
     entry_scale_=prism_test::graspEntryScale(n_);
     lift_scale_=prism_test::pickLiftScale(n_);
+    reduce_turn_timing_=n_->has_parameter("reduce_turn_timing") && n_->get_parameter("reduce_turn_timing").as_bool();
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
       retreat_scale_=.045;
@@ -884,7 +929,19 @@ public:
     const auto attach_end=Wall::now()+5s;
     while(right_.scene().getAttachedObjects({object_id_}).empty() && Wall::now()<attach_end) std::this_thread::sleep_for(100ms);
     require(!right_.scene().getAttachedObjects({object_id_}).empty(),"Right planning attachment unavailable");
-    Pose up=tcp;up.position.z+=.04;auto lift=path(right_,scene(right_),up,lift_scale_);
+    Pose up=tcp;up.position.z+=.04;
+    auto lift_scene=scene(right_);
+    auto lift=path(right_,lift_scene,up,lift_scale_);
+    std::future<std::optional<TransitPreview>> pending;
+    if(direct_route_ && n_->has_parameter("preview_transit") && n_->get_parameter("preview_transit").as_bool()) {
+      try {
+        lift_scene->setCurrentState(lift.getLastWayPoint());
+        lift_scene->getAllowedCollisionMatrixNonConst().setEntry(object_id_,"table_link",false);
+        pending=std::async(std::launch::async,[this,lift_scene]{return previewTransit(lift_scene);});
+      } catch(const std::exception & e) {
+        RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW FALLBACK: %s",e.what());
+      }
+    }
     RCLCPP_INFO(n_->get_logger(),"PICK LIFT PLAN: scale=%.3f duration=%.3f sim s",lift_scale_,lift.getDuration());
     execute(right_,lift,true,paired_.enabled());right_.waitAt(&up,.001,.003);
     const auto lifted=box_.stable();const double rise=lifted.position.z-initial_.position.z;
@@ -896,6 +953,23 @@ public:
     if(stage_=="pick") return;
     if(stage_=="shelf_entry" || stage_=="shelf_place") {
       transfer_=true;held();
+      std::optional<TransitPreview> draft;
+      if(pending.valid()) {
+        const auto wait_start=Wall::now();
+        while(pending.wait_for(windows_.poll)!=std::future_status::ready) {
+          require(rclcpp::ok() && Wall::now()-wait_start<30s,"Transit preview timeout");
+          held();
+        }
+        try {
+          draft=pending.get();
+          if(!draft) RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW FALLBACK: no screening candidate");
+        } catch(const std::exception & e) {
+          RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW FALLBACK: %s",e.what());
+        }
+        RCLCPP_INFO(n_->get_logger(),"TRANSIT PREVIEW WAIT: wall=%.3f s",
+          std::chrono::duration<double>(Wall::now()-wait_start).count());
+        held();
+      }
       const auto & r=selected_route_;
       // The path validator enforces the complete oriented prism's 30 mm
       // shelf-front clearance; this is only a selected-route sanity check.
@@ -918,7 +992,8 @@ public:
           auto snapshot=scene(right_);
           try {
             searchRoute(snapshot->diff(),r[0],r[1],r[2],r[3],r[4],false,nullptr,true,true,fraction);
-            searchRoute(snapshot,r[0],r[1],r[2],r[3],r[4],false,&saved,false,true,fraction);
+            const auto * seed=draft && draft->fraction==fraction ? &*draft : nullptr;
+            searchRoute(snapshot,r[0],r[1],r[2],r[3],r[4],false,&saved,false,true,fraction,false,seed);
             probeShelfPlace(snapshot);
             turn_fraction=fraction;
             direct=true;

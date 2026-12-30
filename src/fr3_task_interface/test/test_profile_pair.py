@@ -14,6 +14,42 @@ profile = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / '
 
 
 class ProfilePairTest(unittest.TestCase):
+    def test_transit_metrics_separate_rehearsal_and_execution(self):
+        records = profile['transit_metrics']([
+            '[queue_right_0]: TRANSIT PREVIEW READY: fraction=0.75 wall=3.723 s',
+            '[queue_right_0]: TRANSIT PREVIEW WAIT: wall=0.102 s',
+            '[queue_right_0]: TRANSIT PREVIEW CHECKED: leg=2',
+            '[queue_right_0]: TRANSIT PREVIEW REPLAN: leg=4 (changed)',
+            '[queue_right_0]: RIGHT SHELF LEG REUSED: leg=4',
+            '[queue_right_1]: TRANSIT PREVIEW FALLBACK: no screening candidate'])
+        self.assertEqual(records[0], dict(plan_s=3.723, wait_s=.102, checked=[2], replan=[4]))
+        self.assertEqual(records[1]['fallback'], 'no screening candidate')
+        self.assertEqual(profile['transit_metrics']([]), {})
+
+    def test_entry_preview_overlap(self):
+        records = profile['preview_metrics']([
+            '[12.0] [queue_left_1]: ENTRY PREVIEW READY: wall=0.500 s',
+            '[11.8] [paired_motion]: PAIRED START: segment=0 duration=3.0 sim s',
+            '[18.0] [paired_motion]: PAIRED PASSED: segment=0 overlap_samples=100',
+            '[19.0] [queue_left_1]: ENTRY PREVIEW REUSED: check=0.120 s',
+            '[40.0] [queue_left_2]: ENTRY PREVIEW READY: wall=0.450 s',
+            '[41.0] [paired_motion]: PAIRED START: segment=8 duration=2.0 sim s',
+            '[45.0] [paired_motion]: PAIRED PASSED: segment=8 overlap_samples=90',
+            '[46.0] [queue_left_2]: ENTRY PREVIEW FALLBACK: start mismatch'])
+        self.assertAlmostEqual(records[1]['overlap_s'], .2)
+        self.assertEqual(records[1]['check_s'], .12)
+        self.assertEqual(records[2]['overlap_s'], 0)
+        self.assertIn('fallback', records[2])
+        self.assertNotIn('check_s', records[2])
+
+    def test_turn_timing_events(self):
+        parse = profile['turn_attempt']
+        self.assertEqual(parse('[queue_right_2]: RIGHT TURN REDUCED TIMING PASSED: raw=2692 input=338 wall=0.346 s'),
+                         dict(task=2, reduced=True, raw=2692, timing_points=338, wall_s=.346))
+        self.assertEqual(parse('[queue_right_1]: RIGHT TURN REDUCED TIMING FALLBACK: jump'),
+                         dict(task=1, reduced=False, reason='jump'))
+        self.assertIsNone(parse('[queue_right_1]: RIGHT WRIST REDUCED TIMING FALLBACK: jump'))
+
     def test_finger_metrics(self):
         result = profile['finger_metrics']([
             '[queue_left_1]: FINGER SETTLE: early=1 wait_ms=140.0',

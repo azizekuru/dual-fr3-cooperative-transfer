@@ -1,6 +1,7 @@
 #include "queue_motion_client.hpp"
 // Isolated physical prism qualification. Shared motion helpers are unchanged.
 #include <future>
+#include <optional>
 #include <sstream>
 #include <iomanip>
 #include <thread>
@@ -254,7 +255,8 @@ class Test {
   }
   robot_trajectory::RobotTrajectory path(const Scene & s,const Pose & end,double scale,
     bool execution=false,HeldPath kind=HeldPath::vertical_lift,double * minimum_margin=nullptr,
-    bool grasp_entry=false,bool across=false) {
+    bool grasp_entry=false,bool across=false,
+    std::vector<moveit::core::RobotStatePtr> * entry_samples=nullptr) {
     prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
     require(motion_.checkedFinePath(*s,s->getCurrentState(),end,points,.05,true),
@@ -397,7 +399,58 @@ class Test {
         int(adaptive_across_timing_),mode,direction.z()*1000,angle,direction.norm(),raw.getWayPointCount());
     }
     profile.report(n_->get_logger(),points.size(),compact_routes_,reduced);
+    if(entry_samples) *entry_samples=std::move(points);
     return t;
+  }
+  struct EntryPreview {
+    std::vector<moveit::core::RobotStatePtr> samples;
+    std::optional<moveit_msgs::msg::RobotTrajectory> timed;
+  };
+  void previewEntry(const fc::Group::Plan & plan,const Pose & pick,EntryPreview & preview) {
+    auto predicted=scene();
+    const auto & jt=plan.trajectory.joint_trajectory;
+    require(!jt.points.empty() && jt.joint_names.size()==7 &&
+      jt.points.back().positions.size()==7,"Incomplete approach endpoint");
+    auto state=predicted->getCurrentState();
+    const auto * group=state.getJointModelGroup(names_.group);
+    require(jt.joint_names==group->getVariableNames(),"Unexpected approach joint order");
+    state.setJointGroupPositions(group,jt.points.back().positions);
+    state.zeroVelocities();state.zeroAccelerations();state.update();
+    predicted->setCurrentState(state);
+    auto entry=path(predicted,pick,entry_scale_,true,HeldPath::vertical_lift,nullptr,true,false,&preview.samples);
+    moveit_msgs::msg::RobotTrajectory msg;
+    entry.getRobotTrajectoryMsg(msg);
+    preview.timed=std::move(msg);
+  }
+  robot_trajectory::RobotTrajectory verifyEntry(const Scene & fresh,const Pose & pick,const EntryPreview & preview) {
+    const auto & start=fresh->getCurrentState();
+    const auto * group=start.getJointModelGroup(names_.group);
+    require(!start.hasAttachedBody(object_id_) && fresh->getWorld()->hasObject(object_id_),
+            "Source object missing or attached");
+    robot_trajectory::RobotTrajectory entry(start.getRobotModel(),names_.group);
+    entry.setRobotTrajectoryMsg(start,*preview.timed);
+    require(entry.getWayPointCount()>1 && preview.samples.size()>1,"Incomplete entry preview");
+    for(const auto & name:group->getVariableNames())
+      require(std::abs(start.getVariablePosition(name)-entry.getFirstWayPoint().getVariablePosition(name))<.0001,
+              "Measured approach differs from prediction");
+    // Preserve current fingers and the other arm. Only replay the left arm joints.
+    auto sample=start;
+    std::vector<double> joints;
+    const auto check=[&](const moveit::core::RobotState & from) {
+      from.copyJointGroupPositions(group,joints);
+      sample.setJointGroupPositions(group,joints);sample.update();
+      require(sample.satisfiesBounds(group) && fc::ArmMotion::jointLimitMargin(sample,group)>=.05 &&
+              !fresh->isStateColliding(sample),"Entry preview failed current scene checks");
+    };
+    check(start);
+    auto middle=start;
+    start.interpolate(entry.getFirstWayPoint(),.5,middle);check(middle);
+    for(const auto & point:preview.samples) check(*point);
+    for(size_t i=0;i<entry.getWayPointCount();++i) check(entry.getWayPoint(i));
+    const auto & end=sample.getGlobalLinkTransform(names_.tcp);
+    require((end.translation()-fc::point(pick)).norm()<.00005 &&
+      Eigen::Quaterniond(end.rotation()).angularDistance(fc::rotation(pick))<.003,"Entry preview endpoint changed");
+    return entry;
   }
   void monitor() {
     const auto p=tracker_.fresh();const auto tcp=motion_.group().getCurrentPose().pose;
@@ -865,13 +918,45 @@ public:
       RCLCPP_INFO(n_->get_logger(),"PAIRED CARRY SELECTED: qualified=%zu carry_margin=%.5f rad",qualified.size(),best_margin);
     }
     g.setJointValueTarget(chosen);
+    EntryPreview preview;
+    const bool ahead=paired_.enabled() && n_->has_parameter("preview_entry") &&
+      n_->get_parameter("preview_entry").as_bool();
     if(paired_.enabled()) {
       motion_.executePlan(fc::PlanOptions{},nullptr,[&](const fc::Group::Plan & plan) {
+        if(ahead) {
+          // The action client alone sends the approach. Planning stays on the
+          // calling thread and never submits motion from the predicted scene.
+          auto approach=std::async(std::launch::async,[&]{return paired_.run(g,plan.trajectory);});
+          const auto begin=Wall::now();
+          try {
+            previewEntry(plan,pick,preview);
+            RCLCPP_INFO(n_->get_logger(),"ENTRY PREVIEW READY: wall=%.3f s",
+              std::chrono::duration<double>(Wall::now()-begin).count());
+          } catch(const std::exception & e) {
+            RCLCPP_INFO(n_->get_logger(),"ENTRY PREVIEW FALLBACK: %s",e.what());
+          }
+          require(approach.get()==moveit::core::MoveItErrorCode::SUCCESS,"Paired approach failed");
+          return;
+        }
         require(paired_.run(g,plan.trajectory)==moveit::core::MoveItErrorCode::SUCCESS,"Paired approach failed");
       });
     } else motion_.executePlan(fc::PlanOptions{},nullptr);
     motion_.waitAt(&pre,.001,.01);
-    auto entry=path(scene(),pick,entry_scale_,true,HeldPath::vertical_lift,nullptr,/*grasp_entry=*/true);
+    auto entry=[&]() {
+      if(preview.timed) {
+        const auto begin=Wall::now();
+        try {
+          auto verified=verifyEntry(scene(),pick,preview);
+          RCLCPP_INFO(n_->get_logger(),"ENTRY PREVIEW REUSED: check=%.3f s",
+            std::chrono::duration<double>(Wall::now()-begin).count());
+          return verified;
+        } catch(const std::exception & e) {
+          RCLCPP_INFO(n_->get_logger(),"ENTRY PREVIEW FALLBACK: %s",e.what());
+        }
+      }
+      return path(scene(),pick,entry_scale_,true,HeldPath::vertical_lift,nullptr,true);
+    }();
+    preview={};
     RCLCPP_INFO(n_->get_logger(),"GRASP ENTRY PLAN: scale=%.3f duration=%.3f sim s",entry_scale_,entry.getDuration());
     execute(entry,false,paired_.enabled());motion_.waitAt(&pick,.0005,.003);
     const auto before=tracker_.stable();require((fc::point(before)-fc::point(initial_)).norm()<.001,"Prism moved before closure");

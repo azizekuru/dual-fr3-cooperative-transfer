@@ -535,6 +535,44 @@ masa izinleri değişmez. Seçenek kullanılmadığında katsayı 0,030'dur.
 Karşılaştırmada diğer seçenekleri sabit tutun. Uç nokta hız sınırları
 nedeniyle katsayıdaki artış plan süresine aynı oranda yansımayabilir.
 
+### Sağ kol taşıma ön planı
+
+Çalışma alanı kökünde `python3 src/fr3_task_interface/scripts/repeat_transit.py --repeat 2 --nvidia`
+aynı üçlü profili iki ayrı Gazebo oturumunda çalıştırır. NVIDIA seçeneği
+isteğe bağlıdır. Sol kavrama ön planı kapalıdır. Her deneme yeni bir raf
+kaydı kullanır ve normal profilin kavrama duruşu önbelleğini paylaşır.
+`log/transit_batch_*/results.csv` dosyasında aktarım başarısı ile dokuz
+bölümün yeniden hesaplanmadan doğrulanması ayrı sütunlardadır. Aktarım
+veya ölçüm başarısız olursa seri durur.
+
+Sabit Gazebo kuyruğunda `--preview-transit` doğrudan rotası etkin olan
+nesneler için kaldırma sırasında ayrı bir sahnede taşıma taslağı hesaplar.
+Kaldırmadan sonra güncel sahnede aynı dönüş seçilirse yalnızca 2, 4 ve 5
+numaralı bölümler yeniden kontrol edilerek provaya alınabilir. Uyuşmayan
+bölümler tekrar hesaplanır. İlk yükselme, rafa giriş, yerleştirme provası
+ve yürütme öncesi fiziksel doğrulamalar korunur. Rapordaki bölüm sayısı
+prova aşamasına aittir. Önceki ölçümle karşılaştırırken bekleme dahil raf
+süresine ve toplam görev süresine birlikte bakın.
+
+### Sol kavrama yolunu önceden hesaplama
+
+Sabit Gazebo kuyruğunda `--preview-entry` eşli yaklaşma komutuyla beraber
+sol kolun raf girişini planlar. İlk görevin tek başına yaklaşması değişmez.
+Varışta ölçülen başlangıç, ham yol, zamanlanmış yol ve hedef güncel sahnede
+doğrulanır. Uyuşmazlıkta normal planlayıcı devreye girer. Ortak yürütücü
+iki kolun yollarını yine birlikte kontrol eder. Raporda çakışma, ortak komutun
+başlangıç ve bitiş kayıtlarına göre hesaplanır. Fiziksel hareket ölçümü veya
+net süre kazancı olarak yorumlanmamalıdır.
+
+### Sağ kolun ilk dönüşü
+
+Sabit görev kuyruğunda `--reduce-turn-timing --reduce-shelf-timing-points` ile
+sağ kolun ilk dönüşünde 25 cm üzerindeki uygun yolların zamanlaması için
+her sekizinci nokta ve son nokta kullanılır. Önce tam yol, sonra zamanlanan
+yol ve ara örnekleri kontrol edilir. Deneme reddedilirse tam hesap yapılır.
+Özet, ön planlama ve yeniden planlama denemelerini birlikte sayar.
+Bu süreler başka işlemlerle çakışabilir.
+
 ### Tutucu geri bildirimi
 
 Sabit Gazebo kuyruğunda `--adaptive-fingers` iki parmak da hedef aralığındaysa

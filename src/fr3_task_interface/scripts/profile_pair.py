@@ -119,6 +119,65 @@ def compact_routes_verified(profiles, count):
                for arm in ('left', 'right') for i in range(count))
 
 
+def transit_metrics(lines):
+    records = {}
+    for line in lines:
+        match = re.search(r'\[queue_right_(\d+)\]: TRANSIT PREVIEW (\w+): (.*)', line)
+        if not match:
+            continue
+        task, event, detail = match.groups()
+        record = records.setdefault(int(task), dict(checked=[], replan=[]))
+        duration = re.search(r'wall=([\d.]+) s', detail)
+        leg = re.match(r'leg=(\d+)', detail)
+        if duration and event in ('READY', 'WAIT'):
+            record['plan_s' if event == 'READY' else 'wait_s'] = float(duration[1])
+        elif leg and event in ('CHECKED', 'REPLAN'):
+            record[event.lower()].append(int(leg[1]))
+        elif event == 'FALLBACK':
+            record['fallback'] = detail
+    return records
+
+
+def preview_metrics(lines):
+    tasks, segments = {}, {}
+    for line in lines:
+        if 'ENTRY PREVIEW' not in line and 'PAIRED ' not in line:
+            continue
+        segment = re.search(r'\[([\d.]+)\] \[paired_motion\]: PAIRED (START|PASSED): segment=(\d+)\b', line)
+        if segment:
+            segments.setdefault(int(segment[3]), {})[segment[2]] = float(segment[1])
+        event = re.search(r'\[([\d.]+)\] \[queue_left_(\d+)\]: ENTRY PREVIEW (READY|REUSED|FALLBACK): (.*)', line)
+        if not event:
+            continue
+        task = tasks.setdefault(int(event[2]), {})
+        if event[3] == 'FALLBACK':
+            task['fallback'] = event[4]
+        elif (duration := re.match(r'(?:wall|check)=([\d.]+) s', event[4])):
+            if event[3] == 'READY':
+                task.update(end=float(event[1]), plan_s=float(duration[1]))
+            else:
+                task['check_s'] = float(duration[1])
+    for index, task in tasks.items():
+        pair = segments.get(8*(index-1), {})
+        if 'end' in task and 'START' in pair and 'PASSED' in pair:
+            task['overlap_s'] = max(0., min(task['end'], pair['PASSED']) -
+                                    max(task['end']-task['plan_s'], pair['START']))
+    return tasks
+
+
+def turn_attempt(line):
+    match = re.search(r'\[queue_right_(\d+)\]: RIGHT TURN REDUCED TIMING (PASSED|FALLBACK): (.*)', line)
+    if not match:
+        return None
+    result = dict(task=int(match[1]), reduced=match[2]=='PASSED')
+    sizes = re.match(r'raw=(\d+) input=(\d+) wall=([\d.]+) s', match[3])
+    if sizes:
+        result.update(raw=int(sizes[1]), timing_points=int(sizes[2]), wall_s=float(sizes[3]))
+    else:
+        result['reason'] = match[3]
+    return result
+
+
 def finger_metrics(lines):
     waits = [m.groups() for line in lines
              if (m := re.search(r'FINGER SETTLE: early=([01]) wait_ms=([\d.]+)', line))]
@@ -198,6 +257,7 @@ def summarize(folder):
     alignment_attempts = []
     crossings = {}
     wrist_attempts = []
+    turn_attempts = []
     entries = {}
     exits = {}
     retreats = {}
@@ -217,6 +277,9 @@ def summarize(folder):
                 carry_time = re.search(r'\[queue_left_(\d+)\]: LEFT TABLE CARRY PLAN TIMING: wall=([\d.]+) s', line)
                 if carry_time and carry_time[1] in crossings:
                     crossings[carry_time[1]]['wall_s'] = float(carry_time[2])
+                turn = turn_attempt(line)
+                if turn:
+                    turn_attempts.append(turn)
                 wrist = re.search(r'\[queue_right_(\d+)\]: RIGHT WRIST REDUCED TIMING (PASSED|FALLBACK): (.*)', line)
                 if wrist:
                     record = dict(task=int(wrist[1]), reduced=wrist[2]=='PASSED')
@@ -304,6 +367,31 @@ def summarize(folder):
     if stats.get('trio') and not stats['transitions_verified']:
         print('İki görev geçişinin tüm ortak hareketleri doğrulanamadı.')
     measured = stats['measured_s']
+    if stats.get('preview_transit') and log.exists():
+        with log.open(errors='replace') as lines:
+            drafts = stats['transit_previews'] = transit_metrics(lines)
+        checks = sum(len(t['checked']) for t in drafts.values())
+        replans = sum(len(t['replan']) for t in drafts.values())
+        wait = sum(t.get('wait_s', 0) for t in drafts.values())
+        print(f"Sağ taşıma ön planı — doğrulanan bölüm {checks}, yeniden hesaplanan {replans}, "
+              f"ek bekleme {wait:.3f} s")
+        if not drafts:
+            print("Taşıma ön planı kaydı bulunamadı.")
+        for index, task in sorted(drafts.items()):
+            print(f"Sağ görev {index+1} — hesap {task.get('plan_s', 0):.3f} s, "
+                  f"doğrulanan {task['checked']}, tekrar {task['replan']}", task.get('fallback',''))
+        if 'right_route_recheck' in totals:
+            print(f"Bekleme dahil raf yolu yeniden kontrolü {totals['right_route_recheck']+wait:.2f} s")
+    if stats.get('preview_entry') and log.exists():
+        with log.open(errors='replace') as lines:
+            previews = stats['entry_previews'] = preview_metrics(lines)
+        print(f"Sol kavrama ön planı — kullanılan {sum('check_s' in t for t in previews.values())}, "
+              f"yeniden planlanan {sum('fallback' in t for t in previews.values())}")
+        for index, task in sorted(previews.items()):
+            overlap = f"{task['overlap_s']:.3f} s" if 'overlap_s' in task else 'ölçülemedi'
+            print(f"Görev {index+1} — hesap {task.get('plan_s', 0):.3f} s, "
+                  f"ortak hareket komutuyla çakışma {overlap}, "
+                  f"kontrol {task.get('check_s', 0):.3f} s", task.get('fallback', ''))
     if 'idle_s' in stats:
         print(f"İki kolun da hareketsiz ölçüldüğü süre — {stats['idle_s']:.1f} s")
     if stats.get('adaptive_fingers') and log.exists():
@@ -315,6 +403,12 @@ def summarize(folder):
         print(f"Gazebo temas sensörü kapalı — {len(stats.get('idle_contacts_omitted', []))} görev dışı nesne")
     consistent = abs(delta)<=max(2,stats['process_s']*.01)
     stats['wrist_attempts'] = wrist_attempts
+    stats['turn_attempts'] = turn_attempts
+    if turn_attempts or stats.get('reduce_turn_timing'):
+        passed_turns = [a for a in turn_attempts if a['reduced']]
+        print(f"Sağ kol ilk dönüş — azaltılmış hesap {len(passed_turns)}, "
+              f"tam hesaba dönüş {len(turn_attempts)-len(passed_turns)}, "
+              f"başarılı hesaplar {sum(a.get('wall_s', 0) for a in passed_turns):.2f} s")
     if wrist_attempts or stats.get('reduce_wrist_timing'):
         passed = sum(a['reduced'] for a in wrist_attempts)
         print(f"Sağ bilek ön kontrolü — azaltılmış giriş {passed}/{len(wrist_attempts)}, "
@@ -524,8 +618,15 @@ def main():
     from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import JointState
     parser = argparse.ArgumentParser()
+    parser.add_argument('--output-dir', type=Path, help='Henüz oluşturulmamış ölçüm klasörü')
     parser.add_argument('--gui',action='store_true')
     alignment_options(parser)
+    parser.add_argument('--preview-transit', action='store_true',
+                        help='Sağ kol kaldırırken doğrudan raf rotasının taşıma bölümlerini hazırla')
+    parser.add_argument('--preview-entry', action='store_true',
+                        help='Eşli yaklaşmada sol kavrama yolunu önceden hesapla ve varışta doğrula')
+    parser.add_argument('--reduce-turn-timing', action='store_true',
+                        help='Sağ kol ilk dönüşünde zamanlama girdisini azalt (--reduce-shelf-timing-points gerekir)')
     parser.add_argument('--adaptive-fingers', action='store_true',
                         help='İki parmak hedefte kararlıysa komut sonrası beklemeyi erken bitir')
     parser.add_argument('--two-step-seating', action='store_true',
@@ -592,6 +693,8 @@ def main():
         parser.error('--prewarm-release-gate için --adaptive-gate gerekiyor.')
     if args.adaptive_gate and args.verify != 'fast':
         parser.error('--adaptive-gate için --verify fast gerekiyor.')
+    if args.reduce_turn_timing and not args.reduce_shelf_timing_points:
+        parser.error('--reduce-turn-timing için --reduce-shelf-timing-points gerekiyor.')
     if args.two_step_seating:
         args.adaptive_seating = True
     if args.omit_idle_contacts and not args.lighter_idle:
@@ -611,6 +714,9 @@ def main():
                      FR3_PROFILE_ADAPTIVE_GATE='1' if args.adaptive_gate else '0',
                      FR3_PROFILE_OMIT_IDLE_CONTACTS='1' if args.omit_idle_contacts else '0',
                      FR3_PROFILE_IDLE='1' if args.lighter_idle else '0',
+                     FR3_PROFILE_PREVIEW_TRANSIT='1' if args.preview_transit else '0',
+                     FR3_PROFILE_PREVIEW_ENTRY='1' if args.preview_entry else '0',
+                     FR3_PROFILE_TURN_TIMING='1' if args.reduce_turn_timing else '0',
                      FR3_PROFILE_FINGERS='1' if args.adaptive_fingers else '0',
                      FR3_PROFILE_TWO_STEP='1' if args.two_step_seating else '0',
                      FR3_PROFILE_SEATING='1' if args.adaptive_seating else '0',
@@ -620,7 +726,11 @@ def main():
                      FR3_PROFILE_ENTRY='1' if args.faster_grasp_entry else '0',
                      FR3_PROFILE_ALIGN={.030:'0', .045:'1', .060:'2', .080:'3'}[args.align_scale])
     Path('log').mkdir(exist_ok=True)
-    folder = Path(tempfile.mkdtemp(dir='log',prefix='pair_profile_')).resolve()
+    if args.output_dir is None:
+        folder = Path(tempfile.mkdtemp(dir='log',prefix='pair_profile_')).resolve()
+    else:
+        folder = args.output_dir.resolve()
+        folder.mkdir(exist_ok=False)
     print(folder,flush=True)
     inv = Inventory(Inventory.initial_state('mixed'))
     keys = []
@@ -713,7 +823,7 @@ def main():
                 if any(marker in line for marker in ('IDLE POSE 25 Hz:', 'TABLE ALIGN PLAN:',
                                                       'GRASP ENTRY PLAN:', 'SHELF EXIT PLAN:', 'EMPTY RETREAT PLAN:',
                                                       'PICK LIFT PLAN:', 'LEFT ALIGN REDUCED TIMING',
-                                                      'RIGHT WRIST REDUCED TIMING')):
+                                                      'RIGHT WRIST REDUCED TIMING', 'ENTRY PREVIEW', 'TRANSIT PREVIEW')):
                     print(line.strip(),flush=True)
                 warm = re.search(r'\[queue_table_gate_(\d+)_permit\]: PREWARMED RELEASE GATE:', line)
                 if warm:
@@ -751,6 +861,9 @@ def main():
     stats.update(compact_routes=args.compact_routes)
     stats.update(prewarm_release_gate=args.prewarm_release_gate, prewarmed_tasks=sorted(prewarmed))
     stats.update(adaptive_gate=args.adaptive_gate, gate_windows=gate_windows)
+    stats.update(preview_transit=args.preview_transit)
+    stats.update(preview_entry=args.preview_entry)
+    stats.update(reduce_turn_timing=args.reduce_turn_timing)
     stats.update(adaptive_fingers=args.adaptive_fingers)
     stats.update(adaptive_seating=args.adaptive_seating, two_step_seating=args.two_step_seating)
     stats.update(faster_pick_lift=args.faster_pick_lift)

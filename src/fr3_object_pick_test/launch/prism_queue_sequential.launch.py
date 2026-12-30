@@ -231,6 +231,9 @@ def setup(context):
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
                             'faster_grasp_entry': os.environ.get('FR3_PROFILE_ENTRY') == '1',
+                            'preview_transit': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_TRANSIT') == '1',
+                            'preview_entry': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_ENTRY') == '1',
+                            'reduce_turn_timing': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_TURN_TIMING') == '1',
                             'adaptive_fingers': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_FINGERS') == '1',
                             'two_step_seating': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_TWO_STEP') == '1',
                             'adaptive_seating': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_SEATING') == '1',
