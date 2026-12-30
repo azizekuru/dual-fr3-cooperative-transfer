@@ -134,6 +134,8 @@ class Test {
   double alignment_scale_=.03;
   double entry_scale_=.03;
   double lift_scale_=.02;
+  prism_test::TwoSpeedEntry two_speed_entry_;
+  bool geometry_rehearsal_=false;
   bool compact_routes_=false;
   // Smallest Jacobian singular value along the rehearsed paths of one posture.
   prism_test::jacobian::SigmaWatch sigma_watch_;
@@ -274,8 +276,12 @@ class Test {
       const auto * joints=state.getJointModelGroup(names_.group);
       const double margin=fc::ArmMotion::jointLimitMargin(state,joints);
       if(minimum_margin) *minimum_margin=std::min(*minimum_margin,margin);
-      require(state.satisfiesBounds(joints) && margin>=.05 &&
-        !s->isStateColliding(state,names_.group),"Prism path state invalid after timing");
+      // Name the failed check: bounds, joint-limit margin or collision.
+      if(!state.satisfiesBounds(joints) || margin<.05)
+        throw std::runtime_error("Prism path state invalid after timing: joint margin "+std::to_string(margin)+
+          " rad (required 0.05)"+(state.satisfiesBounds(joints) ? "" : ", outside joint bounds"));
+      if(s->isStateColliding(state,names_.group))
+        throw std::runtime_error("Prism path state invalid after timing: collision");
       if(!state.hasAttachedBody(object_id_)) return;
       const auto * body=state.getAttachedBody(object_id_);
       const auto & tf=body->getGlobalCollisionBodyTransforms().front();
@@ -301,6 +307,22 @@ class Test {
     for(const auto & state:points) validate(*state);
     for(const auto & state:points) sigma_watch_.observe(*state,names_.group,names_.tcp);
     profile.validated=prism_test::RouteProfile::Clock::now();
+    double raw_margin=std::numeric_limits<double>::infinity();
+    if(prism_test::rehearsalOnly())
+      for(const auto & p:points)
+        raw_margin=std::min(raw_margin,fc::ArmMotion::jointLimitMargin(*p,p->getJointModelGroup(names_.group)));
+    if(prism_test::rehearsalOnly() && raw_margin>=prism_test::kRehearsalMarginReserve) {
+      // Rehearsal: every fine-path state is already validated above and stays
+      // clear of the joint-limit margin. The result is never executed or reused.
+      require(!execution && !entry_samples,"An executable or previewed path cannot be a rehearsal");
+      robot_trajectory::RobotTrajectory checked(motion_.group().getRobotModel(),names_.group);
+      for(const auto & p:points) checked.addSuffixWayPoint(*p,0.);
+      const auto & endpoint=checked.getLastWayPoint().getGlobalLinkTransform(names_.tcp);
+      require((endpoint.translation()-fc::point(end)).norm()<.00005 &&
+        Eigen::Quaterniond(endpoint.rotation()).angularDistance(fc::rotation(end))<.003,
+        "Rehearsed prism endpoint diverged");
+      return checked;
+    }
     robot_trajectory::RobotTrajectory t(motion_.group().getRobotModel(),names_.group);
     robot_trajectory::RobotTrajectory raw(motion_.group().getRobotModel(),names_.group);
     // Raw points stay local and read-only. Timing always modifies independent states.
@@ -387,7 +409,10 @@ class Test {
     }
     const bool diagnostic=grasp_entry && prism_test::exerciseEntryRecovery();
     if(diagnostic) RCLCPP_WARN(n_->get_logger(),"ENTRY TIMING TEST: simulating timing failure");
-    if(!reduced && (forced || diagnostic || !motion_.timeWithRetry(t,scale,true)) &&
+    const bool two_speed=grasp_entry && two_speed_entry_.enabled && !forced && !diagnostic && !reduced &&
+      prism_test::twoSpeedEntryTiming(motion_,raw,t,two_speed_entry_.fast_scale,scale,two_speed_entry_.slow_distance,
+        validate,n_->get_logger());
+    if(!reduced && !two_speed && (forced || diagnostic || !motion_.timeWithRetry(t,scale,true)) &&
        (forced || !grasp_entry || !prism_test::recoverEntryTiming(motion_,raw,t,scale,validate,n_->get_logger()))) {
       RCLCPP_WARN(n_->get_logger(),"PRISM TIMING FALLBACK: %s (%s)",
         forced ? "forced diagnostic" : "TOTG retries exhausted",
@@ -397,7 +422,19 @@ class Test {
       t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
       RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
     }
-    if(!(reduced && (alignment || (across && adaptive_across_timing_)))) finish(t);
+    if(!(reduced && (alignment || (across && adaptive_across_timing_)))) {
+      const double margin_before=minimum_margin ? *minimum_margin : 0.;
+      try {finish(t);}
+      catch(const std::runtime_error & e) {
+        // The fine path itself is valid; only resampled timed states failed.
+        // Use the exact-path timing, which validates every interpolated state.
+        if(minimum_margin) *minimum_margin=margin_before;
+        RCLCPP_WARN(n_->get_logger(),"PRISM TIMING RECHECK: %s; using exact-path checked timing",e.what());
+        t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
+        finish(t);
+        RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
+      }
+    }
     if(across && execution) {
       const char * mode=forced ? "forced" : !straight ? "full" : !reduced ? "fallback" :
         std::abs(direction.z())<.0001 ? "standard" : "adaptive";
@@ -583,6 +620,8 @@ class Test {
   }
   bool table_permitted_=false;
   double qualifyTableRoute(const Scene & start, bool check_placement) {
+    // Only checked: the executed table paths are planned and timed later.
+    prism_test::RehearsalScope rehearsal(geometry_rehearsal_);
     double margin=std::numeric_limits<double>::infinity();
     auto carry=start->diff();
     const auto *body=carry->getCurrentState().getAttachedBody(object_id_);
@@ -769,6 +808,8 @@ public:
     motion_.connect();auto & g=motion_.group();g.setEndEffectorLink(names_.tcp);g.setPoseReferenceFrame("world");
     entry_scale_=prism_test::graspEntryScale(n_);
     lift_scale_=prism_test::pickLiftScale(n_);
+    two_speed_entry_=prism_test::twoSpeedEntry(n_);
+    geometry_rehearsal_=prism_test::geometryRehearsal(n_);
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     min_sigma_=prism_test::jacobian::minSigmaParameter(n_);
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
@@ -835,6 +876,7 @@ public:
         } else if(stage_=="table_place" && placement_qualified) return false;
         if(posture.empty()) st.copyJointGroupPositions(names_.group,posture);
         sigma_watch_.reset();
+        prism_test::RehearsalScope rehearsal(geometry_rehearsal_);
         try {
           auto s=rank_carry ? base->diff() : base;
           s->setCurrentState(st);auto entry=path(s,pick,entry_scale_);

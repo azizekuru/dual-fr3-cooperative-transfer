@@ -125,6 +125,10 @@ class RightPick {
   double shelf_transit_scale_=.03;
   double entry_scale_=.03;
   double lift_scale_=.02;
+  prism_test::TwoSpeedEntry two_speed_entry_;
+  bool direct_right_approach_=false;
+  bool geometry_rehearsal_=false;
+  bool reduce_route_timing_=false;
   bool compact_routes_=false;
   // Smallest Jacobian singular value along the rehearsed paths of one posture.
   prism_test::jacobian::SigmaWatch sigma_watch_;
@@ -244,7 +248,7 @@ class RightPick {
   // and reject any result that leaves the original Cartesian path.
   bool tryShelfTiming(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,
                       const robot_trajectory::RobotTrajectory & raw,robot_trajectory::RobotTrajectory & t,
-                      bool wrist,bool turn) {
+                      bool wrist,bool turn,bool general=false) {
     if(raw.getWayPointCount()<9) return false;
     const Eigen::Vector3d start=raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).translation();
     const Eigen::Vector3d direction=fc::point(target)-start;
@@ -255,8 +259,11 @@ class RightPick {
     const bool quarter_turn=raw.getWayPointCount()>=512 && direction.norm()<.01 &&
       std::abs(arc-M_PI/2)<.003;
     const bool travel=direction.norm()>(turn ? .25 : .30) && (direct_route_ || arc<.0001);
-    if(wrist ? quarter_turn : travel) {
-      const char * label=wrist ? "RIGHT WRIST" : turn ? "RIGHT TURN" : "RIGHT SHELF";
+    // General route legs: any checked Cartesian leg, parameterised by
+    // translation, or by rotation when the leg only turns the wrist.
+    const bool by_angle=wrist || (general && direction.norm()<.001 && arc>.001);
+    if(wrist ? quarter_turn : (travel || (general && (direction.norm()>=.001 || arc>.001)))) {
+      const char * label=wrist ? "RIGHT WRIST" : turn ? "RIGHT TURN" : travel ? "RIGHT SHELF" : "RIGHT ROUTE";
       const auto started=Wall::now();
       robot_trajectory::RobotTrajectory candidate(raw.getRobotModel(),names_.group);
       const size_t last=raw.getWayPointCount()-1;
@@ -281,7 +288,7 @@ class RightPick {
             const auto & tcp=sample.getGlobalLinkTransform(names_.tcp);
             // A wrist turn can have zero translation. Parameterize by angular
             // progress and check both translation and the full SLERP orientation.
-            const double ratio=wrist ? orientation.angularDistance(Eigen::Quaterniond(tcp.rotation()))/arc :
+            const double ratio=by_angle ? orientation.angularDistance(Eigen::Quaterniond(tcp.rotation()))/arc :
               (tcp.translation()-start).dot(direction)/direction.squaredNorm();
             require(ratio>=previous_ratio-1e-5 && ratio<=1.001 &&
               (tcp.translation()-start-ratio*direction).norm()<.0001 &&
@@ -304,7 +311,7 @@ class RightPick {
     }
     return false;
   }
-  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false,bool wrist_probe=false,bool turn=false) {
+  robot_trajectory::RobotTrajectory path(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,bool carry_path=false,bool park_lift=false,bool straight_transit=false,bool transit=false,bool grasp_entry=false,bool wrist_probe=false,bool turn=false,bool route_leg=false) {
     if(searchMode()) {
       auto start=s->getCurrentState();start.zeroVelocities();start.zeroAccelerations();s->setCurrentState(start);
     }
@@ -315,6 +322,22 @@ class RightPick {
     for(const auto & p:points) validate(s,*p,motion.names(),carry_path);
     for(const auto & p:points) sigma_watch_.observe(*p,motion.names().group,motion.names().tcp);
     profile.validated=prism_test::RouteProfile::Clock::now();
+    double raw_margin=std::numeric_limits<double>::infinity();
+    if(prism_test::rehearsalOnly())
+      for(const auto & p:points)
+        raw_margin=std::min(raw_margin,fc::ArmMotion::jointLimitMargin(*p,p->getJointModelGroup(motion.names().group)));
+    if(prism_test::rehearsalOnly() && raw_margin>=prism_test::kRehearsalMarginReserve) {
+      // Rehearsal: every fine-path state is already validated above and stays
+      // clear of the joint-limit margin. The result is never executed, so it
+      // is returned untimed.
+      require(!park_lift,"Parking lift cannot be a rehearsal");
+      robot_trajectory::RobotTrajectory checked(motion.group().getRobotModel(),motion.names().group);
+      for(const auto & p:points) checked.addSuffixWayPoint(*p,0.);
+      const auto & end=checked.getLastWayPoint().getGlobalLinkTransform(motion.tcp());
+      require((end.translation()-fc::point(target)).norm()<.00005 && Eigen::Quaterniond(end.rotation()).angularDistance(fc::rotation(target))<.003,
+        "Right prism rehearsal endpoint diverged");
+      return checked;
+    }
     robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);
     robot_trajectory::RobotTrajectory raw(motion.group().getRobotModel(),motion.names().group);
     // Raw points stay local and read-only. Timing always modifies independent states.
@@ -326,8 +349,9 @@ class RightPick {
     }
     profile.prepared=prism_test::RouteProfile::Clock::now();
     const bool wrist=reduce_wrist_timing_ && wrist_probe;
-    const bool reduced=carry_path && (wrist || (reduce_shelf_timing_points_ && (straight_transit || turn))) &&
-      tryShelfTiming(motion,s,target,scale,raw,t,wrist,turn);
+    const bool general=route_leg && reduce_route_timing_;
+    const bool reduced=carry_path && (wrist || general || (reduce_shelf_timing_points_ && (straight_transit || turn))) &&
+      tryShelfTiming(motion,s,target,scale,raw,t,wrist,turn,general);
     if(compact_routes_ && !reduced) {
       const auto before=prism_test::RouteProfile::Clock::now();
       t=robot_trajectory::RobotTrajectory(raw,true);
@@ -335,7 +359,10 @@ class RightPick {
     }
     const bool diagnostic=grasp_entry && prism_test::exerciseEntryRecovery();
     if(diagnostic) RCLCPP_WARN(n_->get_logger(),"ENTRY TIMING TEST: simulating timing failure");
-    const bool timed=reduced || (!diagnostic && motion.timeWithRetry(t,scale,true)) ||
+    const bool two_speed=grasp_entry && two_speed_entry_.enabled && !diagnostic && !reduced &&
+      prism_test::twoSpeedEntryTiming(motion,raw,t,two_speed_entry_.fast_scale,scale,two_speed_entry_.slow_distance,
+        [&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);},n_->get_logger());
+    const bool timed=two_speed || reduced || (!diagnostic && motion.timeWithRetry(t,scale,true)) ||
       (grasp_entry && prism_test::recoverEntryTiming(motion,raw,t,scale,
         [&](const moveit::core::RobotState & p){validate(s,p,motion.names(),carry_path);},n_->get_logger()));
     // Only the empty 80 mm parking lift has this simulation-time budget.
@@ -607,7 +634,7 @@ class RightPick {
       // Only the unsaved standard-route rehearsal has a stationary wrist turn.
       const bool wrist_probe=!run && !saved && !direct && leg_index==2;
       const bool turn_timing=reduce_turn_timing_ && leg_index==1;
-      auto leg=checked ? std::move(*checked) : path(right_,s,target,scale,true,false,straight,transit,false,wrist_probe,turn_timing);
+      auto leg=checked ? std::move(*checked) : path(right_,s,target,scale,true,false,straight,transit,false,wrist_probe,turn_timing,/*route_leg=*/true);
       if(run) {
         const double plan_wall=std::chrono::duration<double>(Wall::now()-plan_start).count();
         RCLCPP_INFO(n_->get_logger(),"PRISM ENTRY LEG: center=(%.4f,%.4f,%.4f) yaw=%.0f",center.x(),center.y(),center.z(),angle*180/M_PI);
@@ -618,6 +645,7 @@ class RightPick {
           plan_wall,std::chrono::duration<double>(Wall::now()-execute_start).count(),leg.getDuration());
         require(s->setPlanningSceneMsg(right_.sceneSnapshot()),"Prism entry scene refresh failed");
       } else {
+        require(!saved || !prism_test::rehearsalOnly(),"A rehearsal cannot save an executable shelf leg");
         if(saved) leg.getRobotTrajectoryMsg((*saved)[leg_index].emplace());
         s->setCurrentState(leg.getLastWayPoint());
       }
@@ -682,12 +710,41 @@ class RightPick {
   void pickup() {
     auto & g=right_.group();right_.checkStartState("RIGHT PRISM START");hand_.command(false);
     const std::vector<double> ready{0,-.785,0,-2.356,0,1.571,.785};
-    g.setJointValueTarget(ready);
-    right_.executePlan(fc::PlanOptions{},nullptr,[&](const fc::Group::Plan & plan){
-      auto snapshot=scene(right_);checkPlan(right_,snapshot,plan,snapshot->getCurrentState());
-      execute(right_,plan.trajectory,false);
-    });
-    right_.waitAt(nullptr);resting();
+    bool at_ready=false;
+    const auto goReady=[&] {
+      g.setJointValueTarget(ready);
+      right_.executePlan(fc::PlanOptions{},nullptr,[&](const fc::Group::Plan & plan){
+        auto snapshot=scene(right_);checkPlan(right_,snapshot,plan,snapshot->getCurrentState());
+        execute(right_,plan.trajectory,false);
+      });
+      right_.waitAt(nullptr);resting();at_ready=true;
+    };
+    // Optional: plan the free approach straight from where the previous shelf
+    // task left the arm. The ready pose stays the fallback when that plan fails.
+    if(direct_right_approach_) {
+      RCLCPP_INFO(n_->get_logger(),"RIGHT DIRECT APPROACH: skipping ready; free approach planned from current posture");
+      resting();
+    } else goReady();
+    // Plans and checks the free approach from the current state. With the
+    // direct approach, a failure returns to ready once and plans again.
+    const auto approachPlan=[&](const std::vector<double> & joints) {
+      const auto attempt=[&] {
+        g.setStartStateToCurrentState();g.setJointValueTarget(joints);fc::Group::Plan plan;
+        require(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"Right free approach planning failed");
+        auto inflated=scene(right_);checkPlan(right_,inflated,plan,inflated->getCurrentState());
+        return plan;
+      };
+      if(at_ready) return attempt();
+      // OMPL is randomised: retry the direct route before returning to ready.
+      std::string reason;
+      for(int i=0;i<3;++i) {
+        try {return attempt();}
+        catch(const std::exception & e) {reason=e.what();}
+      }
+      RCLCPP_WARN(n_->get_logger(),"RIGHT DIRECT APPROACH FALLBACK: %s (3 attempts); returning to ready first",reason.c_str());
+      goReady();
+      return attempt();
+    };
     Pose pick,pre;bool moved=false;
     for(const Eigen::Vector3d direction:std::vector<Eigen::Vector3d>{-Eigen::Vector3d::UnitX(),-Eigen::Vector3d::UnitY(),Eigen::Vector3d::UnitX(),Eigen::Vector3d::UnitY()}) {
       width_=prism_test::sideGraspWidth(initial_,Eigen::Vector3d::UnitZ().cross(direction),dims_,cylinder_);
@@ -711,6 +768,7 @@ class RightPick {
           searched_postures.push_back(joints);
         }
         sigma_watch_.reset();
+        prism_test::RehearsalScope rehearsal(geometry_rehearsal_);
         try {
           auto s=base->diff();s->setCurrentState(st);
           s->getAllowedCollisionMatrixNonConst().setEntry(object_id_,names_.left_finger,true);
@@ -817,9 +875,7 @@ class RightPick {
       for(size_t k=0;k<std::min(postures.size(),fc::ArmMotion::kPostureTries);++k) {
         require(right_.scene().applyCollisionObject(object(initial_,.025)),"Could not inflate prism for free approach");
         try {
-          g.setStartStateToCurrentState();g.setJointValueTarget(postures[k].joints);fc::Group::Plan plan;
-          require(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"Right free approach planning failed");
-          auto inflated=scene(right_);checkPlan(right_,inflated,plan,inflated->getCurrentState());
+          auto plan=approachPlan(postures[k].joints);
           require(right_.scene().applyCollisionObject(object(initial_)),"Could not restore exact prism");
           moved=true;execute(right_,plan.trajectory,false,paired_.enabled());right_.waitAt(&pre,.001,.003);
           right_.setBoxCollisions({{names_.left_finger,true},{names_.right_finger,true}});
@@ -875,6 +931,12 @@ public:
     if(!n_->has_parameter("faster_shelf_transit")) n_->declare_parameter("faster_shelf_transit",false);
     entry_scale_=prism_test::graspEntryScale(n_);
     lift_scale_=prism_test::pickLiftScale(n_);
+    two_speed_entry_=prism_test::twoSpeedEntry(n_);
+    if(!n_->has_parameter("direct_right_approach")) n_->declare_parameter("direct_right_approach",false);
+    direct_right_approach_=n_->get_parameter("direct_right_approach").as_bool();
+    geometry_rehearsal_=prism_test::geometryRehearsal(n_);
+    if(!n_->has_parameter("reduce_route_timing")) n_->declare_parameter("reduce_route_timing",false);
+    reduce_route_timing_=n_->get_parameter("reduce_route_timing").as_bool();
     reduce_turn_timing_=n_->has_parameter("reduce_turn_timing") && n_->get_parameter("reduce_turn_timing").as_bool();
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     min_sigma_=prism_test::jacobian::minSigmaParameter(n_);

@@ -1,10 +1,12 @@
 // A local timing alternative for an already collision-checked straight path.
 // Does not change the shared transfer implementation or relax its constraints.
 #pragma once
+#include <array>
 #include <functional>
 #include <cstdlib>
 #include <string_view>
 #include "fr3_cooperative_control/arm_motion.hpp"
+#include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
 
 namespace prism_test {
 using Validate = std::function<void(const moveit::core::RobotState &)>;
@@ -72,6 +74,141 @@ inline bool recoverEntryTiming(fr3_cooperative_control::ArmMotion & motion,
     }
   }
   return false;
+}
+
+// Two-phase timing for an already collision-checked straight grasp entry.
+// The geometry stays the checked fine path; only the timing changes. The part
+// farther than slow_distance from the grasp is timed at fast_scale. The final
+// part, where the open fingers straddle the object, keeps the normal entry
+// velocity scale and uses fast_scale only for acceleration, so it reaches and
+// leaves that speed sooner. Its peak TCP speed is held at or below the peak of
+// the single-speed entry: if faster ramps would exceed it (curved joint path),
+// the slow phase is retimed proportionally slower. Both phases start and end
+// at rest. On any failed check the result is left untouched and false is
+// returned, so the caller keeps the single-speed timing.
+// TimeTrajectory(trajectory, velocity_scale, acceleration_scale).
+using TimeTrajectory = std::function<bool(robot_trajectory::RobotTrajectory &,double,double)>;
+inline double peakTcpSpeed(const robot_trajectory::RobotTrajectory & t,const std::string & tcp) {
+  double peak=0.;
+  for(size_t i=1;i<t.getWayPointCount();++i) {
+    const double dt=t.getWayPointDurationFromPrevious(i);
+    if(dt>0.) peak=std::max(peak,(t.getWayPoint(i).getGlobalLinkTransform(tcp).translation()-
+      t.getWayPoint(i-1).getGlobalLinkTransform(tcp).translation()).norm()/dt);
+  }
+  return peak;
+}
+inline bool twoSpeedEntryTiming(const std::string & tcp,const TimeTrajectory & time,
+  const robot_trajectory::RobotTrajectory & raw, robot_trajectory::RobotTrajectory & result,
+  double fast_scale,double slow_scale,double slow_distance,const Validate & validate,
+  const rclcpp::Logger & logger)
+{
+  using fr3_cooperative_control::require;
+  if(raw.getWayPointCount()<9 || !(fast_scale>slow_scale) || !(slow_distance>0.)) return false;
+  const auto start=raw.getFirstWayPoint().getGlobalLinkTransform(tcp);
+  const auto end=raw.getLastWayPoint().getGlobalLinkTransform(tcp);
+  const Eigen::Vector3d delta=end.translation()-start.translation();
+  const Eigen::Quaterniond q(start.rotation()),goal(end.rotation());
+  if(delta.norm()<slow_distance+.01) return false;
+  const size_t last=raw.getWayPointCount()-1;
+  size_t split=last;
+  for(size_t i=0;i<=last;++i)
+    if((raw.getWayPoint(i).getGlobalLinkTransform(tcp).translation()-end.translation()).norm()<=slow_distance) {
+      split=i;break;
+    }
+  if(split<4 || split+4>last) return false;
+  const auto timed=[&](size_t from,size_t to,double velocity,double acceleration,robot_trajectory::RobotTrajectory & out) {
+    out.clear();
+    for(size_t i=from;i<=to;++i) out.addSuffixWayPoint(raw.getWayPoint(i),0.);
+    return time(out,velocity,acceleration);
+  };
+  robot_trajectory::RobotTrajectory reference(raw.getRobotModel(),raw.getGroup());
+  robot_trajectory::RobotTrajectory outer(raw.getRobotModel(),raw.getGroup());
+  robot_trajectory::RobotTrajectory inner(raw.getRobotModel(),raw.getGroup());
+  if(!timed(0,last,slow_scale,slow_scale,reference) || !timed(0,split,fast_scale,fast_scale,outer) ||
+     !timed(split,last,slow_scale,fast_scale,inner)) {
+    RCLCPP_WARN(logger,"TWO SPEED ENTRY REJECTED: phase timing failed; keeping single-speed entry");
+    return false;
+  }
+  const double limit=peakTcpSpeed(reference,tcp);
+  double slow_velocity=slow_scale;
+  for(int retry=0;retry<3 && peakTcpSpeed(inner,tcp)>limit;++retry) {
+    slow_velocity*=.99*limit/peakTcpSpeed(inner,tcp);
+    if(!timed(split,last,slow_velocity,fast_scale,inner)) {
+      RCLCPP_WARN(logger,"TWO SPEED ENTRY REJECTED: slow phase retiming failed; keeping single-speed entry");
+      return false;
+    }
+  }
+  try {
+    require(limit>0. && peakTcpSpeed(inner,tcp)<=limit*1.001,"Slow phase faster than single-speed entry");
+    const auto & names=raw.getGroup()->getVariableNames();
+    const auto & junction=outer.getLastWayPoint();
+    for(const auto & name:names)
+      require(std::abs(junction.getVariablePosition(name)-inner.getFirstWayPoint().getVariablePosition(name))<1e-6 &&
+              std::abs(junction.getVariableVelocity(name))<1e-6,"Phase junction is not a common rest state");
+    robot_trajectory::RobotTrajectory joined(outer,true);
+    for(size_t i=1;i<inner.getWayPointCount();++i)
+      joined.addSuffixWayPoint(inner.getWayPoint(i),inner.getWayPointDurationFromPrevious(i));
+    require(joined.getWayPointCount()>=2 && std::isfinite(joined.getDuration()) && joined.getDuration()>0.,
+            "Invalid two-speed entry duration");
+    auto sample=joined.getFirstWayPoint();
+    double previous=0.;
+    for(size_t i=0;i<joined.getWayPointCount();++i) {
+      const auto & b=joined.getWayPoint(i);
+      const auto & a=i ? joined.getWayPoint(i-1) : b;
+      double change=0.;
+      for(const auto & name:names) {
+        const double d=std::abs(b.getVariablePosition(name)-a.getVariablePosition(name));
+        require(d<.02,"Two-speed entry joint jump");
+        change=std::max(change,d);
+      }
+      const int steps=std::max(1,int(std::ceil(change/.001)));
+      for(int j=1;j<=steps;++j) {
+        a.interpolate(b,double(j)/steps,sample);sample.update();
+        const auto & tf=sample.getGlobalLinkTransform(tcp);
+        const double ratio=std::clamp((tf.translation()-start.translation()).dot(delta)/delta.squaredNorm(),0.,1.);
+        require(ratio>=previous-1e-5 &&
+                (tf.translation()-start.translation()-ratio*delta).norm()<.0001 &&
+                Eigen::Quaterniond(tf.rotation()).angularDistance(q.slerp(ratio,goal))<.0015,
+                "Two-speed entry left checked corridor");
+        previous=ratio;
+        validate(sample);
+      }
+    }
+    require((joined.getLastWayPoint().getGlobalLinkTransform(tcp).translation()-end.translation()).norm()<.00005,
+            "Two-speed entry endpoint changed");
+    const double fast_m=(raw.getWayPoint(split).getGlobalLinkTransform(tcp).translation()-start.translation()).norm();
+    RCLCPP_INFO(logger,"TWO SPEED ENTRY: fast scale=%.3f over %.3f m (%.3f s), slow velocity scale=%.4f over %.3f m (%.3f s), "
+      "total=%.3f sim s (single-speed %.3f s); slow-zone peak TCP %.4f <= single-speed peak %.4f m/s",
+      fast_scale,fast_m,outer.getDuration(),slow_velocity,delta.norm()-fast_m,inner.getDuration(),
+      joined.getDuration(),reference.getDuration(),peakTcpSpeed(inner,tcp),limit);
+    result=std::move(joined);
+    return true;
+  } catch(const std::runtime_error & e) {
+    RCLCPP_WARN(logger,"TWO SPEED ENTRY REJECTED: %s; keeping single-speed entry",e.what());
+  }
+  return false;
+}
+
+inline bool twoSpeedEntryTiming(fr3_cooperative_control::ArmMotion & motion,
+  const robot_trajectory::RobotTrajectory & raw, robot_trajectory::RobotTrajectory & result,
+  double fast_scale,double slow_scale,double slow_distance,const Validate & validate,
+  const rclcpp::Logger & logger)
+{
+  // Same TOTG variants as ArmMotion::timeWithRetry(fine=true), with separate
+  // velocity and acceleration scales.
+  const auto time=[](robot_trajectory::RobotTrajectory & t,double velocity,double acceleration) {
+    const robot_trajectory::RobotTrajectory original(t,true);
+    for(const auto & v:{std::array<double,3>{.00001,.005,.000001},std::array<double,3>{.00002,.005,.00001},
+                        std::array<double,3>{.000005,.0025,.000001}}) {
+      t=robot_trajectory::RobotTrajectory(original,true);
+      trajectory_processing::TimeOptimalTrajectoryGeneration timing(v[0],v[1],v[2]);
+      if(timing.computeTimeStamps(t,fr3_cooperative_control::speed(velocity),fr3_cooperative_control::speed(acceleration)))
+        return true;
+    }
+    t=robot_trajectory::RobotTrajectory(original,true);
+    return false;
+  };
+  return twoSpeedEntryTiming(motion.tcp(),time,raw,result,fast_scale,slow_scale,slow_distance,validate,logger);
 }
 
 inline robot_trajectory::RobotTrajectory checkedTiming(

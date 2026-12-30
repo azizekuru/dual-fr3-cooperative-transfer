@@ -42,6 +42,8 @@
     require(right_.scene().applyAttachedCollisionObject(a),"Could not synchronize shelf prism attachment");
   }
   void probeShelfPlace(const Scene & s) {
+    // Only checked: placeShelf() plans and times the executed descent itself.
+    prism_test::RehearsalScope rehearsal(geometry_rehearsal_);
     require(bool(shelf_contacts_),"Missing shelf placement monitor");
     seating_=true;
     try {

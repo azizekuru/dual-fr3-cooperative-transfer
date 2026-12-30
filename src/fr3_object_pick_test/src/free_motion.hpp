@@ -1,6 +1,7 @@
 #pragma once
 #include "seating_step.hpp"
 #include <chrono>
+#include <stdexcept>
 
 #include <moveit/move_group_interface/move_group_interface.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -67,6 +68,51 @@ inline double pickLiftScale(const rclcpp::Node::SharedPtr & node) {
 inline double graspEntryScale(const rclcpp::Node::SharedPtr & node) {
   return node->has_parameter("faster_grasp_entry") &&
     node->get_parameter("faster_grasp_entry").as_bool() ? .045 : .030;
+}
+
+// Rehearsal scope: paths planned inside are only checked for geometry
+// (collisions, joint margins, corridors, Jacobian) and are never executed, so
+// path() may skip trajectory timing. The flag is thread-local: background
+// workers that prepare executable trajectories are never affected.
+inline bool & rehearsalFlag() {static thread_local bool value=false;return value;}
+inline bool rehearsalOnly() {return rehearsalFlag();}
+// Timing may move resampled states slightly off the checked fine-path states.
+// Paths this close to the 0.05 rad joint-limit margin keep full timing and
+// timed-state validation even in a rehearsal.
+constexpr double kRehearsalMarginReserve=.06;
+class RehearsalScope {
+public:
+  explicit RehearsalScope(bool enabled):previous_(rehearsalFlag()) {if(enabled) rehearsalFlag()=true;}
+  ~RehearsalScope() {rehearsalFlag()=previous_;}
+  RehearsalScope(const RehearsalScope &)=delete;
+  RehearsalScope & operator=(const RehearsalScope &)=delete;
+private:
+  bool previous_;
+};
+inline bool geometryRehearsal(const rclcpp::Node::SharedPtr & node) {
+  if(!node->has_parameter("geometry_rehearsal")) node->declare_parameter("geometry_rehearsal",false);
+  const bool enabled=node->get_parameter("geometry_rehearsal").as_bool();
+  if(enabled) RCLCPP_INFO(node->get_logger(),"GEOMETRY REHEARSAL ENABLED: rehearsal paths are checked without timing");
+  return enabled;
+}
+
+// Optional two-phase grasp entry: faster outside, normal entry scale for the
+// final slow_distance. Disabled by default.
+struct TwoSpeedEntry {bool enabled=false;double fast_scale=.10;double slow_distance=.04;};
+inline TwoSpeedEntry twoSpeedEntry(const rclcpp::Node::SharedPtr & node) {
+  if(!node->has_parameter("two_speed_grasp_entry")) node->declare_parameter("two_speed_grasp_entry",false);
+  if(!node->has_parameter("grasp_entry_fast_scale")) node->declare_parameter("grasp_entry_fast_scale",.10);
+  if(!node->has_parameter("grasp_entry_slow_distance")) node->declare_parameter("grasp_entry_slow_distance",.04);
+  TwoSpeedEntry entry;
+  entry.enabled=node->get_parameter("two_speed_grasp_entry").as_bool();
+  entry.fast_scale=node->get_parameter("grasp_entry_fast_scale").as_double();
+  entry.slow_distance=node->get_parameter("grasp_entry_slow_distance").as_double();
+  if(!(entry.fast_scale>0. && entry.fast_scale<=.15 && entry.slow_distance>=.02 && entry.slow_distance<=.10))
+    throw std::runtime_error("Invalid two-speed grasp entry parameters");
+  if(entry.enabled)
+    RCLCPP_INFO(node->get_logger(),"TWO SPEED ENTRY ENABLED: fast_scale=%.3f slow_distance=%.3f m",
+      entry.fast_scale,entry.slow_distance);
+  return entry;
 }
 
 inline bool speedStage1(const rclcpp::Node::SharedPtr & node) {
