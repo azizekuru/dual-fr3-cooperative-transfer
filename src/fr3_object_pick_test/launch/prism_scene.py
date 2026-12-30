@@ -89,6 +89,30 @@ def carry_parameters(legacy, description, layout, height=0.035):
                              highest_support+0.12+height/2]}
 
 
+def shadowless_world(source):
+    """World SDF with shadows disabled: lights cast none and the scene renders none.
+
+    Shadows only change the picture, never physics or contacts, and rendering
+    them costs the Gazebo GUI noticeable GPU/CPU time on slow machines.
+    """
+    root = ET.parse(source).getroot()
+    world = root.find('world')
+    for light in world.iter('light'):
+        cast = light.find('cast_shadows')
+        if cast is None:
+            cast = ET.SubElement(light, 'cast_shadows')
+        cast.text = 'false'
+    scene = world.find('scene')
+    if scene is None:
+        scene = ET.Element('scene')
+        world.insert(0, scene)
+    shadows = scene.find('shadows')
+    if shadows is None:
+        shadows = ET.SubElement(scene, 'shadows')
+    shadows.text = 'false'
+    return ET.tostring(root, encoding='utf-8', xml_declaration=True)
+
+
 def generate(row, col, target_row=3, target_col=1, object_id='target_box', object_profile='prism60'):
     binding = object_binding(object_id)
     legacy = legacy_module()
@@ -111,7 +135,7 @@ def generate(row, col, target_row=3, target_col=1, object_id='target_box', objec
     model = prism_model(bringup / 'models/target_box/model.sdf', object_id, object_profile)
     model_file = folder / 'prism.sdf';ET.ElementTree(model).write(model_file)
     world_file = folder / 'world.sdf'
-    world_file.write_bytes((bringup / 'worlds/placement.sdf').read_bytes())
+    world_file.write_bytes(shadowless_world(bringup / 'worlds/placement.sdf'))
     center, surface = source_center(cfg, row, col, spec['dimensions_m'][2])
     parameters.append({'object_dimensions': spec['dimensions_m'], 'object_shape': spec['shape']})
     parameters.append({'source_front_y': source_front(cfg)})

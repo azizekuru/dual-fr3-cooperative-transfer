@@ -3,13 +3,14 @@
 #include <moveit_msgs/action/execute_trajectory.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include "fr3_cooperative_control/arm_motion.hpp"
+#include "sim_deadline.hpp"
 
 namespace prism_test {
 class QueueMotionClient {
 public:
   using Action=moveit_msgs::action::ExecuteTrajectory;
 
-  explicit QueueMotionClient(const rclcpp::Node::SharedPtr & node) {
+  explicit QueueMotionClient(const rclcpp::Node::SharedPtr & node) : clock_(node->get_clock()) {
     if(!node->has_parameter("queue_motion_action"))
       node->declare_parameter("queue_motion_action",std::string{});
     const auto name=node->get_parameter("queue_motion_action").as_string();
@@ -37,12 +38,13 @@ public:
     auto goal=acceptance.get();
     require(bool(goal),"Queue motion goal rejected");
     auto result=client_->async_get_result(goal);
-    const auto deadline=fr3_cooperative_control::Wall::now()+300s;
+    // Includes waiting for the other arm, which is paced by the simulation.
+    SimDeadline deadline(clock_,300.);
     while(result.wait_for(100ms)!=std::future_status::ready) {
       if(!rclcpp::ok()) throw std::runtime_error("Queue motion interrupted");
-      if(fr3_cooperative_control::Wall::now()>=deadline) {
+      if(const auto reason=deadline.expired();!reason.empty()) {
         client_->async_cancel_goal(goal);
-        throw std::runtime_error("Queue motion goal timed out");
+        throw std::runtime_error("Queue motion goal timed out ("+reason+")");
       }
     }
     const auto outcome=result.get();
@@ -51,6 +53,7 @@ public:
     return moveit::core::MoveItErrorCode(outcome.result->error_code);
   }
 private:
+  rclcpp::Clock::SharedPtr clock_;
   rclcpp_action::Client<Action>::SharedPtr client_;
 };
 }

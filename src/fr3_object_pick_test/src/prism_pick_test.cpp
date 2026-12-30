@@ -25,6 +25,8 @@
 #include "verification_windows.hpp"
 #include "prism_grasp_geometry.hpp"
 #include "table_gate_latch.hpp"
+#include "sim_deadline.hpp"
+#include "jacobian_metrics.hpp"
 namespace fc = fr3_cooperative_control;
 using namespace std::chrono_literals;
 using fc::require;
@@ -133,6 +135,9 @@ class Test {
   double entry_scale_=.03;
   double lift_scale_=.02;
   bool compact_routes_=false;
+  // Smallest Jacobian singular value along the rehearsed paths of one posture.
+  prism_test::jacobian::SigmaWatch sigma_watch_;
+  double min_sigma_=prism_test::jacobian::kDefaultMinSigma;
   double retreat_scale_=.04;
   double shelf_exit_scale_=.03;
   Eigen::Vector3d table_center_,table_size_,carry_target_;
@@ -186,9 +191,9 @@ class Test {
       "Released prism outside placement/support tolerances");
   }
   void supportWindow(double seconds) {
-    const auto start=n_->now();const auto wall=Wall::now();
+    const auto start=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);
     while((n_->now()-start).seconds()<seconds) {
-      require(rclcpp::ok() && Wall::now()-wall<30s,"Prism support simulation clock timeout");
+      require(rclcpp::ok(),"Prism support interrupted");clock_guard.check("Prism support simulation clock timeout");
       const auto p=tracker_.fresh();
       require(supported(),"Prism support not continuously verified by both sensors");
       require(std::abs(bottom(p)-place_surface_)<.0003 && tilt(p)<.00873 &&
@@ -294,6 +299,7 @@ class Test {
       }
     };
     for(const auto & state:points) validate(*state);
+    for(const auto & state:points) sigma_watch_.observe(*state,names_.group,names_.tcp);
     profile.validated=prism_test::RouteProfile::Clock::now();
     robot_trajectory::RobotTrajectory t(motion_.group().getRobotModel(),names_.group);
     robot_trajectory::RobotTrajectory raw(motion_.group().getRobotModel(),names_.group);
@@ -486,11 +492,14 @@ class Test {
       require(std::abs(current->getVariablePosition(name)-t.getFirstWayPoint().getVariablePosition(name))<.01,
         "Prism trajectory start mismatch");
     moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);
+    prism_test::jacobian::logReport(n_->get_logger(),*current,names_.group,names_.tcp,msg,pair);
     auto result=std::async(std::launch::async,[this,msg,pair]{return pair ? paired_.run(motion_.group(),msg) : motion_.group().execute(msg);});
     try {
-      const auto deadline=Wall::now()+(pair ? 310s : 125s);
+      const double planned=rclcpp::Duration(msg.joint_trajectory.points.back().time_from_start).seconds();
+      // Budget in simulated progress: a slow simulation is not a failed motion.
+      prism_test::SimDeadline deadline(n_->get_clock(),std::max(pair ? 310. : 125.,3.*planned+30.));
       while(result.wait_for(100ms)!=std::future_status::ready) {
-        require(Wall::now()<deadline,"Prism execution wall timeout");
+        deadline.check("Prism execution timeout");
         if(holding) monitor();
         else if(release_monitor_) releasedSample();
       }
@@ -500,9 +509,9 @@ class Test {
     } catch(...) {if(pair) paired_.cancel();motion_.group().stop();if(result.valid()) result.wait();throw;}
   }
   void hold() {
-    const auto start=n_->now();const auto wall=Wall::now();
+    const auto start=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);
     while((n_->now()-start).seconds()<windows_.hold) {
-      require(rclcpp::ok() && Wall::now()-wall<30s,"Prism hold simulation clock timeout");
+      require(rclcpp::ok(),"Prism hold interrupted");clock_guard.check("Prism hold simulation clock timeout");
       monitor();std::this_thread::sleep_for(windows_.poll);
     }
   }
@@ -520,12 +529,15 @@ class Test {
     try {
       RCLCPP_INFO(n_->get_logger(),"%s: object=%s gate=%s; continuous grasp monitor active",
         release ? "PRISM LEFT RELEASE READY" : "PRISM LEFT SOURCE READY",object_id_.c_str(),gate_name.c_str());
-      const auto deadline=Wall::now()+std::chrono::seconds(table_wait_seconds_);
+      // Same rule as the table gate coordinator: the wait ends only after the
+      // budget has passed in both wall and simulation time, or the clock stalls.
+      prism_test::SimDeadline deadline(n_->get_clock(),static_cast<double>(table_wait_seconds_));
       const bool adaptive=early_table_ && n_->has_parameter("adaptive_gate") &&
                           n_->get_parameter("adaptive_gate").as_bool();
       unsigned samples=0;
       do {
-        require(rclcpp::ok() && Wall::now()<deadline,"Table permit timeout; held prism requires reconciliation");
+        require(rclcpp::ok(),"Table permit wait interrupted; held prism requires reconciliation");
+        deadline.check("Table permit timeout; held prism requires reconciliation");
         monitor();const auto current=tracker_.fresh();
         require((fc::point(current)-fc::point(held)).norm()<.003 && tilt(current)<.00873,
           "Prism moved while waiting for table permit");
@@ -595,10 +607,12 @@ class Test {
       const auto yaws=cylinder_ ? std::array<double,4>{-M_PI/2,0.,M_PI/2,M_PI} :
         std::array<double,4>{-M_PI/2,M_PI/2,M_PI,0.};
       for(double yaw:yaws) {
+        const double sigma_before=sigma_watch_.save();
         try {
           probePlacement(carry->diff(),yaw);
           place_yaw_=yaw;qualified=true;break;
         } catch(const std::exception & error) {
+          sigma_watch_.restore(sigma_before);
           RCLCPP_WARN(n_->get_logger(),"PRISM PLACE ORIENTATION rejected: yaw=%.0f deg (%s)",yaw*180/M_PI,error.what());
         }
       }
@@ -673,10 +687,10 @@ class Test {
     execute(retreat,false);motion_.waitAt(&goal,.001,.003);
     motion_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});
     motion_.checkStartState("PRISM RELEASED");
-    const auto start=n_->now();const auto wall=Wall::now();
+    const auto start=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);
     Pose final;
     while((n_->now()-start).seconds()<windows_.hold) {
-      require(rclcpp::ok() && Wall::now()-wall<30s,"Prism post-release clock timeout");
+      require(rclcpp::ok(),"Prism post-release interrupted");clock_guard.check("Prism post-release clock timeout");
       releasedSample();final=tracker_.fresh();
       std::this_thread::sleep_for(windows_.poll);
     }
@@ -756,6 +770,7 @@ public:
     entry_scale_=prism_test::graspEntryScale(n_);
     lift_scale_=prism_test::pickLiftScale(n_);
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
+    min_sigma_=prism_test::jacobian::minSigmaParameter(n_);
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
       retreat_scale_=.06;
     if(n_->has_parameter("faster_shelf_exit") && n_->get_parameter("faster_shelf_exit").as_bool())
@@ -800,7 +815,10 @@ public:
     const bool rank_carry=paired_.enabled() && defer_table_plan_ && stage_=="table_place";
     std::vector<std::vector<double>> qualified;
     std::vector<double> best_posture;
-    double best_margin=-1.,best_yaw=0.;
+    double best_margin=-1.,best_yaw=0.,best_sigma=0.;
+    // Best fully rehearsed posture that comes closer to a singularity than
+    // min_sigma_. Used only when no better-conditioned posture qualifies.
+    struct Fallback {std::vector<double> posture;double retreat=0.,yaw=0.,margin=-1.,sigma=-1.;} low_sigma;
     for(double retreat:{.12,.08,.06}) {
     pre.position.y=pick.position.y+retreat;
     const auto rehearse =
@@ -815,6 +833,8 @@ public:
             if(std::equal(prior.begin(),prior.end(),posture.begin(),posture.end(),
                 [](double a,double b){return std::abs(a-b)<.02;})) return false;
         } else if(stage_=="table_place" && placement_qualified) return false;
+        if(posture.empty()) st.copyJointGroupPositions(names_.group,posture);
+        sigma_watch_.reset();
         try {
           auto s=rank_carry ? base->diff() : base;
           s->setCurrentState(st);auto entry=path(s,pick,entry_scale_);
@@ -850,12 +870,27 @@ public:
               const double margin=qualifyTableRoute(forecast,true);
               if(rank_carry) {
                 qualified.push_back(posture);
-                if(margin>best_margin) {
-                  best_posture=posture;best_margin=margin;best_yaw=place_yaw_;
+                const double sigma=sigma_watch_.min();
+                const bool conditioned=sigma>=min_sigma_;
+                RCLCPP_INFO(n_->get_logger(),"JACOBIAN POSTURE: candidate=%zu min_sigma=%.4f carry_margin=%.5f rad %s",
+                  qualified.size(),sigma,margin,conditioned ? "accepted" : "low (kept only as fallback)");
+                if(conditioned && margin>best_margin) {
+                  best_posture=posture;best_margin=margin;best_yaw=place_yaw_;best_sigma=sigma;
+                } else if(!conditioned && sigma>low_sigma.sigma) {
+                  low_sigma={posture,retreat,place_yaw_,margin,sigma};
                 }
               }
             }
             RCLCPP_INFO(n_->get_logger(),"PRISM EXIT PREFLIGHT PASSED: %zu points; full rack collisions enabled",exit.getWayPointCount());
+          }
+          if(!rank_carry && stage_!="pick") {
+            const double sigma=sigma_watch_.min();
+            if(sigma<min_sigma_) {
+              RCLCPP_WARN(n_->get_logger(),"JACOBIAN POSTURE: min_sigma=%.4f below %.3f; trying a better-conditioned posture",sigma,min_sigma_);
+              if(sigma>low_sigma.sigma) low_sigma={posture,retreat,place_yaw_,-1.,sigma};
+              return false;
+            }
+            RCLCPP_INFO(n_->get_logger(),"JACOBIAN POSTURE: min_sigma=%.4f accepted",sigma);
           }
           RCLCPP_INFO(n_->get_logger(),"PRISM PREFLIGHT PASSED: entry=%zu lift=%zu",entry.getWayPointCount(),lift.getWayPointCount());
           if(stage_=="table_place") placement_qualified=true;
@@ -888,7 +923,7 @@ public:
         }
       }
       // A rejected hint must not consume a candidate in the normal search.
-      qualified.clear();best_posture.clear();best_margin=-1.;best_yaw=0.;
+      qualified.clear();best_posture.clear();best_margin=-1.;best_yaw=0.;best_sigma=0.;low_sigma=Fallback{};
       placement_qualified=false;place_yaw_=0.;
       RCLCPP_INFO(n_->get_logger(),"PREGRASP SEED REJECTED: running normal search");
     }
@@ -905,6 +940,15 @@ public:
         pair.first.first.c_str(),pair.first.second.c_str());
     }
     }
+    if(!low_sigma.posture.empty() && ((rank_carry && best_posture.empty()) || (!rank_carry && !found))) {
+      // Every qualified posture came close to a singularity: keep the best of
+      // them rather than failing the task, exactly as before this check.
+      RCLCPP_WARN(n_->get_logger(),"JACOBIAN POSTURE FALLBACK: no posture reaches min_sigma=%.3f; using min_sigma=%.4f",
+        min_sigma_,low_sigma.sigma);
+      pre.position.y=pick.position.y+low_sigma.retreat;
+      if(rank_carry) {best_posture=low_sigma.posture;best_margin=low_sigma.margin;best_yaw=low_sigma.yaw;best_sigma=low_sigma.sigma;}
+      else {chosen=low_sigma.posture;place_yaw_=low_sigma.yaw;found=true;}
+    }
     require(found,"No prism pregrasp with checked entry and lift found");
     if(rank_carry) {
       require(!best_posture.empty(),"Missing checked paired carry posture");
@@ -915,7 +959,7 @@ public:
         for(double value:chosen) joints<<' '<<value;
         RCLCPP_INFO(n_->get_logger(),"PREGRASP SEED CANDIDATE:%s",joints.str().c_str());
       }
-      RCLCPP_INFO(n_->get_logger(),"PAIRED CARRY SELECTED: qualified=%zu carry_margin=%.5f rad",qualified.size(),best_margin);
+      RCLCPP_INFO(n_->get_logger(),"PAIRED CARRY SELECTED: qualified=%zu carry_margin=%.5f rad min_sigma=%.4f",qualified.size(),best_margin,best_sigma);
     }
     g.setJointValueTarget(chosen);
     EntryPreview preview;

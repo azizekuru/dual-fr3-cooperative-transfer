@@ -22,6 +22,8 @@
 #include "verification_windows.hpp"
 #include "prism_grasp_geometry.hpp"
 #include "left_park_evidence.hpp"
+#include "sim_deadline.hpp"
+#include "jacobian_metrics.hpp"
 namespace fc=fr3_cooperative_control;
 using fc::Pose;using fc::Wall;using fc::require;
 using namespace std::chrono_literals;
@@ -124,6 +126,9 @@ class RightPick {
   double entry_scale_=.03;
   double lift_scale_=.02;
   bool compact_routes_=false;
+  // Smallest Jacobian singular value along the rehearsed paths of one posture.
+  prism_test::jacobian::SigmaWatch sigma_watch_;
+  double min_sigma_=prism_test::jacobian::kDefaultMinSigma;
   double retreat_scale_=.03;
   bool reduce_shelf_timing_points_=false;
   bool reduce_wrist_timing_=false;
@@ -308,6 +313,7 @@ class RightPick {
     require(motion.checkedFinePath(*s,s->getCurrentState(),target,points,.05,true),"Right prism fine path rejected");
     profile.fine=prism_test::RouteProfile::Clock::now();
     for(const auto & p:points) validate(s,*p,motion.names(),carry_path);
+    for(const auto & p:points) sigma_watch_.observe(*p,motion.names().group,motion.names().tcp);
     profile.validated=prism_test::RouteProfile::Clock::now();
     robot_trajectory::RobotTrajectory t(motion.group().getRobotModel(),motion.names().group);
     robot_trajectory::RobotTrajectory raw(motion.group().getRobotModel(),motion.names().group);
@@ -367,14 +373,28 @@ class RightPick {
     for(size_t i=0;i<current.size();++i)
       require(std::abs(current[i]-waiting_left_joints_[i])<.003,"Left arm moved during table clearance");
   }
+  // OMPL routes are randomised: a rejected free-space route is replanned before
+  // any motion starts. The joint target must already be set on the group.
+  fc::Group::Plan planCheckedRoute(fc::ArmMotion & motion,const Scene & s,const moveit::core::RobotState & start,
+      const std::string & failure,int attempts=3) {
+    auto & g=motion.group();std::string reason;
+    for(int attempt=1;attempt<=attempts;++attempt) {
+      fc::Group::Plan plan;g.setStartState(start);
+      if(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS) {
+        try {checkPlan(motion,s,plan,start);return plan;}
+        catch(const std::exception & e) {reason=e.what();}
+      } else reason="MoveIt planning failed";
+      RCLCPP_WARN(n_->get_logger(),"%s: attempt %d/%d rejected (%s)%s",failure.c_str(),attempt,attempts,
+        reason.c_str(),attempt<attempts ? "; replanning" : "");
+    }
+    throw std::runtime_error(failure+" after "+std::to_string(attempts)+" attempts: "+reason);
+  }
   void returnAfterClearance() {
     auto snapshot=scene(right_);
     auto & group=right_.group();
     group.setStartState(snapshot->getCurrentState());
     require(group.setJointValueTarget(clearance_start_joints_),"Invalid clearance return posture");
-    fc::Group::Plan plan;
-    require(group.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"No right-arm clearance return route");
-    checkPlan(right_,snapshot,plan,snapshot->getCurrentState());
+    const auto plan=planCheckedRoute(right_,snapshot,snapshot->getCurrentState(),"No right-arm clearance return route");
     execute(right_,plan.trajectory,false);
     right_.waitAt(nullptr);
     const auto reached=group.getCurrentJointValues();
@@ -391,11 +411,14 @@ class RightPick {
     for(size_t i=0;i<msg.joint_trajectory.joint_names.size();++i)
       require(std::abs(current->getVariablePosition(msg.joint_trajectory.joint_names[i])-msg.joint_trajectory.points.front().positions[i])<.01,
         "Right prism execution start mismatch");
+    prism_test::jacobian::logReport(n_->get_logger(),*current,motion.names().group,motion.names().tcp,msg,pair);
     auto result=std::async(std::launch::async,[&]{return pair ? paired_.run(motion.group(),msg) : motion.group().execute(msg);});
     try {
-      const auto deadline=Wall::now()+(pair ? 310s : 125s);
+      const double planned=rclcpp::Duration(msg.joint_trajectory.points.back().time_from_start).seconds();
+      // Budget in simulated progress: a slow simulation is not a failed motion.
+      prism_test::SimDeadline deadline(n_->get_clock(),std::max(pair ? 310. : 125.,3.*planned+30.));
       while(result.wait_for(100ms)!=std::future_status::ready) {
-        require(Wall::now()<deadline,motion.names().group==left_names_.group?"Left parking execution wall timeout":"Right prism execution wall timeout");if(holding) held();else if(released_) releasedSample();else resting();
+        deadline.check(motion.names().group==left_names_.group?"Left parking execution timeout":"Right prism execution timeout");if(holding) held();else if(released_) releasedSample();else resting();
         if(!waiting_left_joints_.empty()) {
           const auto observed=motion.group().getCurrentState(1);
           require(bool(observed),"Waiting left-arm state became unavailable");
@@ -425,8 +448,7 @@ class RightPick {
     auto s=scene(left_);Pose up=left_.group().getCurrentPose().pose;up.position.z+=.08;
     auto lift=path(left_,s,up,.08,false,true);const auto raised=lift.getLastWayPoint();
     auto & g=left_.group();g.setStartState(raised);g.setJointValueTarget(std::vector<double>{0,-.785,0,-2.356,0,1.571,.785});
-    fc::Group::Plan parking;require(g.plan(parking)==moveit::core::MoveItErrorCode::SUCCESS,"Left parking plan rejected");
-    checkPlan(left_,s,parking,raised);g.setStartStateToCurrentState();
+    const auto parking=planCheckedRoute(left_,s,raised,"Left parking plan rejected");g.setStartStateToCurrentState();
     const auto & ready=parking.trajectory.joint_trajectory.points;
     require(!ready.empty(),"Empty left parking trajectory");
     RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: lift=%.3f s (%zu points), ready=%.3f s",
@@ -674,6 +696,9 @@ class RightPick {
       pre=pick;pre.position.x-=.12*direction.x();pre.position.y-=.12*direction.y();
       bool carry_qualified=false;
       std::vector<std::vector<double>> searched_postures;
+      // Best fully rehearsed posture that comes closer to a singularity than
+      // min_sigma_. Used only when no better-conditioned posture qualifies.
+      struct Fallback {std::vector<double> joints;std::array<double,5> route{};double sigma=-1.;} low_sigma;
       const auto feasible=[&](const Scene & base,const moveit::core::RobotState & st) {
         if(stage_!="pick" && carry_qualified) return false;
         if(searchMode()) {
@@ -685,6 +710,7 @@ class RightPick {
           if(searched_postures.size()>=8) return false;
           searched_postures.push_back(joints);
         }
+        sigma_watch_.reset();
         try {
           auto s=base->diff();s->setCurrentState(st);
           s->getAllowedCollisionMatrixNonConst().setEntry(object_id_,names_.left_finger,true);
@@ -731,6 +757,7 @@ class RightPick {
                 if(found) break;
                 for(double yaw:{aligned,0.}) {
                   auto variant=carry->diff();
+                  const double sigma_before=sigma_watch_.save();
                   try {
                     if(target_row_==4) {
                       searchRoute(carry->diff(),profile[0],profile[1],profile[2],profile[3],yaw,false,nullptr,true);
@@ -744,13 +771,20 @@ class RightPick {
                     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SEARCH QUALIFIED: height=%.4f turn=(%.2f,%.2f) front_y=%.2f yaw=%.0f width=%.0f mm; planning only; prism remains on table",profile[0],profile[1],profile[2],profile[3],yaw*180/M_PI,width_*1000);
                     break;
                   } catch(const std::exception & e) {
-                    probing_=false;
+                    probing_=false;sigma_watch_.restore(sigma_before);
                     RCLCPP_WARN(n_->get_logger(),"PRISM SHELF SEARCH candidate rejected height=%.4f turn=(%.2f,%.2f) front_y=%.2f yaw=%.0f: %s",profile[0],profile[1],profile[2],profile[3],yaw*180/M_PI,e.what());
                   }
                 }
               }
               require(found,"No full carry and insertion route for this pickup posture");
             } else shelfRoute(carry,false);
+            const double sigma=sigma_watch_.min();
+            if(sigma<min_sigma_) {
+              RCLCPP_WARN(n_->get_logger(),"JACOBIAN POSTURE: min_sigma=%.4f below %.3f; trying a better-conditioned posture",sigma,min_sigma_);
+              if(sigma>low_sigma.sigma) {st.copyJointGroupPositions(names_.group,low_sigma.joints);low_sigma.route=selected_route_;low_sigma.sigma=sigma;}
+              return false;
+            }
+            RCLCPP_INFO(n_->get_logger(),"JACOBIAN POSTURE: min_sigma=%.4f accepted",sigma);
             carry_qualified=true;
           }
           RCLCPP_INFO(n_->get_logger(),"RIGHT PRISM PREFLIGHT PASSED: width=%.0f mm entry=%zu lift=%zu",width_*1000,entry.getWayPointCount(),lift.getWayPointCount());return true;
@@ -772,6 +806,13 @@ class RightPick {
         }
       }
       if(postures.empty()) postures=right_.validIks(pre,.07,"RIGHT PRISM PICK",feasible);
+      if(postures.empty() && !low_sigma.joints.empty()) {
+        // Every qualified posture came close to a singularity: keep the best of
+        // them rather than failing the task, exactly as before this check.
+        RCLCPP_WARN(n_->get_logger(),"JACOBIAN POSTURE FALLBACK: no posture reaches min_sigma=%.3f; using min_sigma=%.4f",
+          min_sigma_,low_sigma.sigma);
+        selected_route_=low_sigma.route;postures.push_back({low_sigma.joints,0});
+      }
       if(stage_=="shelf_search" && !postures.empty()) return;
       for(size_t k=0;k<std::min(postures.size(),fc::ArmMotion::kPostureTries);++k) {
         require(right_.scene().applyCollisionObject(object(initial_,.025)),"Could not inflate prism for free approach");
@@ -836,6 +877,7 @@ public:
     lift_scale_=prism_test::pickLiftScale(n_);
     reduce_turn_timing_=n_->has_parameter("reduce_turn_timing") && n_->get_parameter("reduce_turn_timing").as_bool();
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
+    min_sigma_=prism_test::jacobian::minSigmaParameter(n_);
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
       retreat_scale_=.045;
     carry_limits_.configure(n_);
@@ -947,8 +989,8 @@ public:
     const auto lifted=box_.stable();const double rise=lifted.position.z-initial_.position.z;
     require(std::abs(rise-.04)<.005 && (fc::point(lifted)-fc::point(initial_)).head<2>().norm()<.005,"Right physical prism did not follow 40 mm lift");
     right_.setBoxCollisions({{"table_link",false}});right_.checkStartState("RIGHT PRISM LIFTED");
-    const auto start=n_->now();const auto wall=Wall::now();
-    while((n_->now()-start).seconds()<windows_.hold) {require(rclcpp::ok() && Wall::now()-wall<30s,"Right prism hold clock timeout");held();std::this_thread::sleep_for(windows_.poll);}
+    const auto start=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);
+    while((n_->now()-start).seconds()<windows_.hold) {require(rclcpp::ok(),"Right prism hold interrupted");clock_guard.check("Right prism hold clock timeout");held();std::this_thread::sleep_for(windows_.poll);}
     RCLCPP_INFO(n_->get_logger(),"PRISM RIGHT PICK HOLD PASSED: width=%.0f mm lift=%.3f mm hold=%.1f sim s max_drift=%.3f mm max_angle=%.3f deg; right gripper stays closed; inventory unchanged",width_*1000,rise*1000,windows_.hold,drift_*1000,angle_*180/M_PI);
     if(stage_=="pick") return;
     if(stage_=="shelf_entry" || stage_=="shelf_place") {
@@ -1013,8 +1055,8 @@ public:
         std::chrono::duration<double>(Wall::now()-recheck_start).count());
       searchRoute(scene(right_),r[0],r[1],r[2],r[3],r[4],true,route,false,direct,turn_fraction);
       if(direct) RCLCPP_INFO(n_->get_logger(),"%s EXECUTED",directLabel());
-      const auto begin=n_->now();const auto deadline=Wall::now()+30s;
-      while((n_->now()-begin).seconds()<windows_.hold) {require(Wall::now()<deadline && rclcpp::ok(),"Prism entry hold clock timeout");held();std::this_thread::sleep_for(windows_.poll);}
+      const auto begin=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);
+      while((n_->now()-begin).seconds()<windows_.hold) {require(rclcpp::ok(),"Prism entry hold interrupted");clock_guard.check("Prism entry hold clock timeout");held();std::this_thread::sleep_for(windows_.poll);}
       auto target=shelf_target_;target.y()=shelf_front_+.03;
       const auto final=box_.stable();const double error=(fc::point(final)-target).norm();
       require(error<.003,"Prism entry endpoint physical error");
@@ -1027,8 +1069,8 @@ public:
     }
 
     transfer_=true;held();shelfRoute(scene(right_),true);
-    const auto hold_start=n_->now();const auto hold_wall=Wall::now();
-    while((n_->now()-hold_start).seconds()<windows_.hold) {require(rclcpp::ok() && Wall::now()-hold_wall<30s,"Right shelf hold clock timeout");held();std::this_thread::sleep_for(windows_.poll);}
+    const auto hold_start=n_->now();prism_test::SimDeadline shelf_guard(n_->get_clock(),30.,30.);
+    while((n_->now()-hold_start).seconds()<windows_.hold) {require(rclcpp::ok(),"Right shelf hold interrupted");shelf_guard.check("Right shelf hold clock timeout");held();std::this_thread::sleep_for(windows_.poll);}
     const auto final=box_.stable();const double error=(fc::point(final)-shelf_target_).norm();
     const double half_y=(fc::rotation(final).toRotationMatrix().row(1).cwiseAbs()*dims_)(0)/2;
     const double clearance=shelf_front_-final.position.y-half_y;

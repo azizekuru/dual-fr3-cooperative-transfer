@@ -5,6 +5,7 @@
 #include <set>
 #include <thread>
 #include "queue_motion_client.hpp"
+#include "sim_deadline.hpp"
 
 namespace fc=fr3_cooperative_control;
 using namespace std::chrono_literals;
@@ -222,12 +223,12 @@ private:
     auto command=merge(paths);
     RCLCPP_INFO(node_->get_logger(),"PAIRED START: segment=%u duration=%.3f sim s",segment_,duration);
     auto execution=std::async(std::launch::async,[&]{return group.execute(command);});
-    const auto deadline=fc::Wall::now()+std::chrono::seconds(static_cast<int>(5.*duration+30.));
+    prism_test::SimDeadline deadline(node_->get_clock(),5.*duration+30.);
     std::array<std::vector<double>,2> previous;
     unsigned overlap_samples=0;
     try {
       while(execution.wait_for(50ms)!=std::future_status::ready) {
-        require(rclcpp::ok() && fc::Wall::now()<deadline,"Queue execution deadline expired");
+        require(rclcpp::ok(),"Queue execution interrupted");deadline.check("Queue execution deadline expired");
         for(const auto & goal:goals) require(!goal->is_canceling(),"Queue actor canceled motion");
         {
           const auto observed=group.getCurrentState(1);

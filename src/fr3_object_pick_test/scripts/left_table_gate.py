@@ -18,6 +18,33 @@ sys.path.insert(0, str(Path(get_package_share_directory('fr3_object_pick_test'))
 from table_gate_policy import validate_gate, validate_stationary, gate_window_ready, has_feedback_window, check_release_manifest
 
 
+class SimBudget:
+    """Time budget for a wait paced by the simulation (twin of prism_test::SimDeadline).
+
+    On a slow machine a fixed wall-clock limit expires while the simulation is
+    still progressing normally. This budget expires only after budget_s of BOTH
+    wall and simulation time, or when the simulation clock has not advanced for
+    stall_s wall seconds (frozen or crashed simulator).
+    """
+    def __init__(self,node,budget_s=600.0,stall_s=120.0):
+        self.node=node;self.budget_s=budget_s;self.stall_s=stall_s
+        self.wall_start=time.monotonic();self.advanced=self.wall_start
+        self.sim_start=None;self.sim_last=None
+
+    def expired(self):
+        now=time.monotonic();sim_now=self.node.get_clock().now().nanoseconds*1e-9
+        if sim_now>0:
+            if self.sim_start is None:self.sim_start=sim_now
+            if self.sim_last is None or sim_now>self.sim_last:
+                self.sim_last=sim_now;self.advanced=now
+        if now-self.advanced>self.stall_s:
+            return 'simulation clock stalled'
+        sim_elapsed=0.0 if self.sim_start is None else self.sim_last-self.sim_start
+        if now-self.wall_start>self.budget_s and sim_elapsed>self.budget_s:
+            return 'wall and simulation time budget exceeded'
+        return ''
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--manifest',required=True)
     parser.add_argument('--await-service')
@@ -29,10 +56,12 @@ def main():
         if args.await_service:
             gate=node.create_client(Trigger,args.await_service)
             scene=node.create_client(GetPlanningScene,'/get_planning_scene')
-            deadline=time.monotonic()+600
+            # Waits for the right arm, which is paced by the simulation.
+            exit_budget=SimBudget(node)
             while not path.is_file():
-                if not rclpy.ok() or time.monotonic()>=deadline:
-                    raise RuntimeError('No successful right exit for release gate')
+                reason=exit_budget.expired()
+                if not rclpy.ok() or reason:
+                    raise RuntimeError('No successful right exit for release gate'+(f' ({reason})' if reason else ''))
                 rclpy.spin_once(node,timeout_sec=.05)
         manifest=json.loads(path.read_text())
         if args.await_service:
@@ -68,11 +97,20 @@ def main():
         subscriptions.append(node.create_subscription(JointState,'/joint_states',observe_joints,qos_profile_sensor_data))
         if not args.await_service:
             gate=node.create_client(Trigger,manifest['service']);scene=node.create_client(GetPlanningScene,'/get_planning_scene')
-        deadline=time.monotonic()+600
+        # The left stage is paced by the simulation. On a slow machine 600 wall
+        # seconds can pass before the left actor even reaches its gate, so time
+        # out only after 600 s of BOTH wall and simulation time. A stalled
+        # simulation clock still ends the wait.
+        budget=SimBudget(node);wall_deadline=None
         def wait(predicate):
-            while rclpy.ok() and time.monotonic()<deadline:
+            while rclpy.ok():
                 rclpy.spin_once(node,timeout_sec=.05)
                 if predicate():return
+                reason=budget.expired()
+                if reason:
+                    raise RuntimeError(f'Left-stage coordinator timeout: {reason}')
+                if wall_deadline is not None and time.monotonic()>wall_deadline:
+                    raise RuntimeError('Left-stage coordinator timeout')
             raise RuntimeError('Left-stage coordinator timeout')
         wait(lambda:gate.service_is_ready() and scene.service_is_ready())
         node.get_logger().info('LEFT TABLE GATE HOLD CHECK: checking object poses and joint feedback')
@@ -103,7 +141,7 @@ def main():
             wait(lambda:time.monotonic()-start>=3)
         # Discovery and joint feedback may arrive later than the pose topics.
         # Require a complete stationary window before querying the scene.
-        deadline=min(deadline,time.monotonic()+15)
+        wall_deadline=time.monotonic()+15
         def feedback_ready():
             now=time.monotonic()
             for arm in ('right','left') if check_both else ('right',):

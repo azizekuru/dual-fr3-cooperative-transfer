@@ -17,9 +17,9 @@
       bottom(p)>=shelf_surface_-.0003,"Released shelf prism moved or lost support");
   }
   void shelfSupportWindow(double seconds) {
-    const auto start=n_->now();const auto deadline=Wall::now()+30s;
+    const auto start=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);
     while((n_->now()-start).seconds()<seconds) {
-      require(rclcpp::ok() && Wall::now()<deadline,"Shelf support clock timeout");
+      require(rclcpp::ok(),"Shelf support interrupted");clock_guard.check("Shelf support clock timeout");
       safe();const auto p=box_.fresh();
       require(shelfSupported() && std::abs(bottom(p)-shelf_surface_)<.0003 &&
         shelfTilt(p)<.00873 && (fc::point(p)-seat_goal_).head<2>().norm()<.003,
