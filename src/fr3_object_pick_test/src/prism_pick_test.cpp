@@ -29,6 +29,7 @@
 #include "jacobian_metrics.hpp"
 #include "null_space_path.hpp"
 #include "object_timing.hpp"
+#include "posture_rank.hpp"
 namespace fc = fr3_cooperative_control;
 using namespace std::chrono_literals;
 using fc::require;
@@ -925,7 +926,11 @@ public:
         // Compare distinct, fully rehearsed postures before committing to a pickup.
         std::vector<double> posture;
         if(rank_carry) {
-          if(qualified.size()>=3 || best_margin>=.10) return false;
+          // Three candidates normally suffice. When none of them keeps 0.08 rad
+          // from the joint limits, look at up to six before accepting a weak one:
+          // a near-limit posture can force a much slower checked entry timing.
+          const size_t limit=best_margin>=.08 ? 3 : 6;
+          if(qualified.size()>=limit || best_margin>=.10) return false;
           st.copyJointGroupPositions(names_.group,posture);
           for(const auto & prior:qualified)
             if(std::equal(prior.begin(),prior.end(),posture.begin(),posture.end(),
@@ -1026,7 +1031,46 @@ public:
       placement_qualified=false;place_yaw_=0.;
       RCLCPP_INFO(n_->get_logger(),"PREGRASP SEED REJECTED: running normal search");
     }
-    found=motion_.closestIk(pre,.07,chosen,change,"PRISM PREFLIGHT",rehearse);
+    if(rank_carry) {
+      // Rank the IK postures before the expensive rehearsals (~10 s each).
+      // The pre-score is cheap: sigma_min and joint margin at the pregrasp,
+      // grasp, lifted and exited poses, solved by IK seeded from the candidate
+      // so it follows the same branch as the straight paths. Postures below
+      // min_sigma_ go last; the rest by margin, ties by the smallest
+      // reconfiguration. The full rehearsal still decides every candidate.
+      const auto postures=motion_.validIks(pre,.07,"PRISM PREFLIGHT");
+      auto base=std::make_shared<planning_scene::PlanningScene>(g.getRobotModel());
+      require(base->setPlanningSceneMsg(motion_.sceneSnapshot()),"Ranking scene import failed");
+      std::vector<prism_test::posture_rank::Ranked> ranked;
+      Pose up=pick;up.position.z+=.04;Pose out=up;out.position.y+=.12;
+      std::vector<Eigen::Isometry3d> keys;
+      for(const Pose * key:{&pick,&up,&out}) {
+        Eigen::Isometry3d target=Eigen::Isometry3d::Identity();
+        target.translation()=fc::point(*key);target.linear()=fc::rotation(*key).toRotationMatrix();
+        keys.push_back(target);
+      }
+      for(const auto & posture:postures) {
+        auto st=base->getCurrentState();
+        const auto * group=st.getJointModelGroup(names_.group);
+        st.setJointGroupPositions(group,posture.joints);st.update();
+        ranked.push_back(prism_test::posture_rank::score(st,group,names_.tcp,keys,posture.change));
+      }
+      prism_test::posture_rank::sort(ranked,min_sigma_);
+      for(size_t i=0;i<ranked.size();++i)
+        RCLCPP_INFO(n_->get_logger(),"CANDIDATE RANK: %zu/%zu key_sigma=%.4f key_margin=%.4f rad change=%.2f rad",
+          i+1,ranked.size(),ranked[i].sigma,ranked[i].margin,ranked[i].change);
+      found=false;
+      size_t rehearsed=0;
+      for(const auto & candidate:ranked) {
+        if(qualified.size()>=(best_margin>=.08 ? 3u : 6u) || best_margin>=.10) break;
+        ++rehearsed;
+        if(rehearse(base,candidate.state)) found=true;
+      }
+      RCLCPP_INFO(n_->get_logger(),"CANDIDATE RANK: rehearsed %zu of %zu, best carry_margin=%.5f",rehearsed,ranked.size(),best_margin);
+      // Ranked candidates exhausted: the original sampling search (up to 24 seeds).
+      if(!found && best_posture.empty())
+        found=motion_.closestIk(pre,.07,chosen,change,"PRISM PREFLIGHT",rehearse);
+    } else found=motion_.closestIk(pre,.07,chosen,change,"PRISM PREFLIGHT",rehearse);
     if(found) break;
     auto diagnostic=scene();auto st=diagnostic->getCurrentState();
     const auto * j=st.getJointModelGroup(names_.group);
@@ -1061,11 +1105,14 @@ public:
       RCLCPP_INFO(n_->get_logger(),"PAIRED CARRY SELECTED: qualified=%zu carry_margin=%.5f rad min_sigma=%.4f",qualified.size(),best_margin,best_sigma);
     }
     g.setJointValueTarget(chosen);
+    // OMPL is randomised and a plan costs ~0.03 s: execute the shortest of
+    // five accepted pregrasp routes instead of the first one.
+    fc::PlanOptions shortest;shortest.attempts=7;shortest.best_of=5;
     EntryPreview preview;
     const bool ahead=paired_.enabled() && n_->has_parameter("preview_entry") &&
       n_->get_parameter("preview_entry").as_bool();
     if(paired_.enabled()) {
-      motion_.executePlan(fc::PlanOptions{},nullptr,[&](const fc::Group::Plan & plan) {
+      motion_.executePlan(shortest,nullptr,[&](const fc::Group::Plan & plan) {
         if(ahead) {
           // The action client alone sends the approach. Planning stays on the
           // calling thread and never submits motion from the predicted scene.
@@ -1083,7 +1130,7 @@ public:
         }
         require(paired_.run(g,plan.trajectory)==moveit::core::MoveItErrorCode::SUCCESS,"Paired approach failed");
       });
-    } else motion_.executePlan(fc::PlanOptions{},nullptr);
+    } else motion_.executePlan(shortest,nullptr);
     motion_.waitAt(&pre,.001,.01);
     auto entry=[&]() {
       if(preview.timed) {

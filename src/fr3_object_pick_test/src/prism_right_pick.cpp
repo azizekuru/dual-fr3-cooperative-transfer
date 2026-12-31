@@ -26,6 +26,7 @@
 #include "jacobian_metrics.hpp"
 #include "object_timing.hpp"
 #include "null_space_path.hpp"
+#include "posture_rank.hpp"
 namespace fc=fr3_cooperative_control;
 using fc::Pose;using fc::Wall;using fc::require;
 using namespace std::chrono_literals;
@@ -344,20 +345,21 @@ class RightPick {
     prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
     if(!motion.checkedFinePath(*s,s->getCurrentState(),target,points,.05,true)) {
-      // Only the empty left park lift may use the null-space retry: a previous
-      // null-space table retreat can leave a joint right at the 0.05 rad margin.
-      require(park_lift && null_space_fallback_,"Right prism fine path rejected");
+      // Same line, same per-point checks against the same scene; only the
+      // spare (7th) degree of freedom keeps joints off their limits. Used by
+      // every straight path of both the right arm and the left park lift.
+      require(null_space_fallback_,"Right prism fine path rejected");
       Eigen::Isometry3d goal=Eigen::Isometry3d::Identity();
       goal.translation()=fc::point(target);goal.linear()=fc::rotation(target).toRotationMatrix();
       const auto & current=s->getCurrentState();
       const auto result=prism_test::null_space::finePath(*s,current,current.getJointModelGroup(motion.names().group),
         current.getLinkModel(motion.names().tcp),goal,.05,points);
       if(!result.ok) {
-        RCLCPP_WARN(n_->get_logger(),"NULL-SPACE FALLBACK FAILED: park lift stopped at %.1f%% of the line: %s",100.*result.done,result.reason.c_str());
+        RCLCPP_WARN(n_->get_logger(),"NULL-SPACE FALLBACK FAILED: %s stopped at %.1f%% of the line: %s",park_lift ? "park lift" : "right straight path",100.*result.done,result.reason.c_str());
         throw std::runtime_error("Right prism fine path rejected");
       }
-      RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK: park lift completed, %zu points, min joint margin %.3f rad, push active on %d steps",
-        points.size(),result.min_margin,result.pushed_steps);
+      RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK: %s completed, %zu points, min joint margin %.3f rad, push active on %d steps",
+        park_lift ? "park lift" : "right straight path",points.size(),result.min_margin,result.pushed_steps);
     }
     profile.fine=prism_test::RouteProfile::Clock::now();
     for(const auto & p:points) validate(s,*p,motion.names(),carry_path);
@@ -441,21 +443,44 @@ class RightPick {
     for(size_t i=0;i<current.size();++i)
       require(std::abs(current[i]-waiting_left_joints_[i])<.003,"Left arm moved during table clearance");
   }
-  // OMPL routes are randomised: a rejected free-space route is replanned before
-  // any motion starts. The joint target must already be set on the group.
+  // OMPL routes are randomised: the same goal can get a short or a needlessly
+  // long route. Planning costs ~0.03 s, so collect up to kFreeRouteCandidates
+  // checked routes and keep the shortest (by planned duration). A rejected
+  // route is simply replaced; the joint target must already be set.
+  static constexpr int kFreeRouteCandidates=5;
+  static double planSeconds(const fc::Group::Plan & plan) {
+    const auto & points=plan.trajectory.joint_trajectory.points;
+    return points.empty() ? 0. : rclcpp::Duration(points.back().time_from_start).seconds();
+  }
+  void logRouteChoice(const std::string & label,const std::vector<double> & durations,double best) {
+    if(durations.size()<2) return;
+    std::ostringstream all;all<<std::fixed<<std::setprecision(2);
+    for(size_t i=0;i<durations.size();++i) all<<(i ? ", " : "")<<durations[i];
+    RCLCPP_INFO(n_->get_logger(),"FREE ROUTE SELECTED: %s shortest of %zu checked plans, %.2f s (all: %s)",
+      label.c_str(),durations.size(),best,all.str().c_str());
+  }
   fc::Group::Plan planCheckedRoute(fc::ArmMotion & motion,const Scene & s,const moveit::core::RobotState & start,
       const std::string & failure,int attempts=3) {
     auto & g=motion.group();std::string reason;
-    for(int attempt=1;attempt<=attempts;++attempt) {
+    fc::Group::Plan best;std::vector<double> durations;double best_s=-1.;
+    const int limit=attempts+kFreeRouteCandidates-1;
+    for(int attempt=1;attempt<=limit && static_cast<int>(durations.size())<kFreeRouteCandidates;++attempt) {
       fc::Group::Plan plan;g.setStartState(start);
       if(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS) {
-        try {checkPlan(motion,s,plan,start);return plan;}
+        try {
+          checkPlan(motion,s,plan,start);
+          const double d=planSeconds(plan);durations.push_back(d);
+          if(best_s<0 || d<best_s) {best=plan;best_s=d;}
+          continue;
+        }
         catch(const std::exception & e) {reason=e.what();}
       } else reason="MoveIt planning failed";
-      RCLCPP_WARN(n_->get_logger(),"%s: attempt %d/%d rejected (%s)%s",failure.c_str(),attempt,attempts,
-        reason.c_str(),attempt<attempts ? "; replanning" : "");
+      RCLCPP_WARN(n_->get_logger(),"%s: attempt %d/%d rejected (%s)%s",failure.c_str(),attempt,limit,
+        reason.c_str(),attempt<limit ? "; replanning" : "");
     }
-    throw std::runtime_error(failure+" after "+std::to_string(attempts)+" attempts: "+reason);
+    if(best_s<0) throw std::runtime_error(failure+" after "+std::to_string(limit)+" attempts: "+reason);
+    logRouteChoice(failure,durations,best_s);
+    return best;
   }
   void returnAfterClearance() {
     auto snapshot=scene(right_);
@@ -770,10 +795,20 @@ class RightPick {
     // direct approach, a failure returns to ready once and plans again.
     const auto approachPlan=[&](const std::vector<double> & joints) {
       const auto attempt=[&] {
-        g.setStartStateToCurrentState();g.setJointValueTarget(joints);fc::Group::Plan plan;
-        require(g.plan(plan)==moveit::core::MoveItErrorCode::SUCCESS,"Right free approach planning failed");
-        auto inflated=scene(right_);checkPlan(right_,inflated,plan,inflated->getCurrentState());
-        return plan;
+        // Shortest of several checked OMPL routes (see planCheckedRoute).
+        fc::Group::Plan best;std::vector<double> durations;double best_s=-1.;
+        std::string reason="Right free approach planning failed";
+        for(int k=0;k<kFreeRouteCandidates;++k) {
+          g.setStartStateToCurrentState();g.setJointValueTarget(joints);fc::Group::Plan plan;
+          if(g.plan(plan)!=moveit::core::MoveItErrorCode::SUCCESS) continue;
+          try {auto inflated=scene(right_);checkPlan(right_,inflated,plan,inflated->getCurrentState());}
+          catch(const std::exception & e) {reason=e.what();continue;}
+          const double d=planSeconds(plan);durations.push_back(d);
+          if(best_s<0 || d<best_s) {best=plan;best_s=d;}
+        }
+        require(best_s>=0,reason);
+        logRouteChoice("right free approach",durations,best_s);
+        return best;
       };
       if(at_ready) return attempt();
       // OMPL is randomised: retry the direct route before returning to ready.
@@ -786,7 +821,7 @@ class RightPick {
       goReady();
       return attempt();
     };
-    Pose pick,pre;bool moved=false;
+    Pose pick,pre;bool moved=false;bool seed_tried=false;
     for(const Eigen::Vector3d direction:std::vector<Eigen::Vector3d>{-Eigen::Vector3d::UnitX(),-Eigen::Vector3d::UnitY(),Eigen::Vector3d::UnitX(),Eigen::Vector3d::UnitY()}) {
       width_=prism_test::sideGraspWidth(initial_,Eigen::Vector3d::UnitZ().cross(direction),dims_,cylinder_);
       pick=initial_;const auto q=fc::handFrame(direction,Eigen::Vector3d::UnitZ().cross(direction));
@@ -884,26 +919,74 @@ class RightPick {
               return false;
             }
             RCLCPP_INFO(n_->get_logger(),"JACOBIAN POSTURE: min_sigma=%.4f accepted",sigma);
+            {
+              std::vector<double> q;st.copyJointGroupPositions(names_.group,q);
+              std::ostringstream joints;joints<<std::setprecision(17);
+              for(double value:q) joints<<' '<<value;
+              RCLCPP_INFO(n_->get_logger(),"RIGHT PREGRASP SEED CANDIDATE: min_sigma=%.4f joints:%s",sigma,joints.str().c_str());
+            }
             carry_qualified=true;
           }
           RCLCPP_INFO(n_->get_logger(),"RIGHT PRISM PREFLIGHT PASSED: width=%.0f mm entry=%zu lift=%zu",width_*1000,entry.getWayPointCount(),lift.getWayPointCount());return true;
         }catch(const std::exception & e){RCLCPP_WARN(n_->get_logger(),"RIGHT PRISM PREFLIGHT rejected: %s",e.what());return false;}
       };
       std::vector<fc::ArmMotion::IkPosture> postures;
-      if(stage_=="shelf_place" && direction.x()<-.99) {
-        // Seeds from physically validated r3c1 entries, never unchecked goals.
+      {
+        // Seeds are IK starting points only: IK is solved again here and the
+        // full rehearsal (feasible) still accepts or rejects the result.
+        std::vector<std::vector<double>> seeds;
+        if(!seed_tried && n_->has_parameter("pregrasp_seed")) {
+          seed_tried=true;
+          const auto seed=n_->get_parameter("pregrasp_seed").as_double_array();
+          if(seed.size()==7 && std::all_of(seed.begin(),seed.end(),[](double v){return std::isfinite(v);})) seeds.push_back(seed);
+        }
+        const size_t parameter_seeds=seeds.size();
+        if(stage_=="shelf_place" && direction.x()<-.99) {
+          // Seeds from physically validated r3c1 entries, never unchecked goals.
+          seeds.push_back({-.143978,-.706548,1.344282,-2.416220,-1.299416,2.326299,-.079173});
+          seeds.push_back({.453056,-.155683,.905826,-2.403323,-1.629322,1.813321,-.028889});
+        }
         auto base=scene(right_);const auto * group=base->getRobotModel()->getJointModelGroup(names_.group);
         Eigen::Isometry3d target=Eigen::Isometry3d::Identity();target.translation()=fc::point(pre);target.linear()=fc::rotation(pre).toRotationMatrix();
-        for(const auto & seed:std::vector<std::vector<double>>{
-          {-.143978,-.706548,1.344282,-2.416220,-1.299416,2.326299,-.079173},
-          {.453056,-.155683,.905826,-2.403323,-1.629322,1.813321,-.028889}}) {
-          auto state=base->getCurrentState();state.setJointGroupPositions(group,seed);state.update();
-          if(!state.setFromIK(group,target,names_.tcp,.15)) continue;
-          state.update();
-          if(!state.satisfiesBounds(group) || fc::ArmMotion::jointLimitMargin(state,group)<.07 || base->isStateColliding(state)) continue;
-          if(feasible(base,state)) {std::vector<double> q;state.copyJointGroupPositions(group,q);postures.push_back({q,0});break;}
+        for(size_t i=0;i<seeds.size() && postures.empty();++i) {
+          auto state=base->getCurrentState();state.setJointGroupPositions(group,seeds[i]);state.update();
+          const bool ok=state.setFromIK(group,target,names_.tcp,.15) && (state.update(),true) &&
+            state.satisfiesBounds(group) && fc::ArmMotion::jointLimitMargin(state,group)>=.07 &&
+            !base->isStateColliding(state) && feasible(base,state);
+          if(ok) {std::vector<double> q;state.copyJointGroupPositions(group,q);postures.push_back({q,0});}
+          if(i<parameter_seeds)
+            RCLCPP_INFO(n_->get_logger(),"RIGHT PREGRASP SEED %s",ok ? "ACCEPTED" : "REJECTED: running normal search");
         }
       }
+      if(postures.empty()) {
+        // Rank the IK postures with the cheap key-pose score, then rehearse
+        // them best first; stop at the first carry-qualified posture.
+        const auto candidates=right_.validIks(pre,.07,"RIGHT PRISM PICK");
+        auto base=scene(right_);const auto * group=base->getRobotModel()->getJointModelGroup(names_.group);
+        std::vector<Eigen::Isometry3d> keys;
+        Pose up=pick;up.position.z+=.04;
+        for(const Pose * key:{&pick,&up}) {
+          Eigen::Isometry3d k=Eigen::Isometry3d::Identity();
+          k.translation()=fc::point(*key);k.linear()=fc::rotation(*key).toRotationMatrix();keys.push_back(k);
+        }
+        std::vector<prism_test::posture_rank::Ranked> ranked;
+        for(const auto & c:candidates) {
+          auto st=base->getCurrentState();st.setJointGroupPositions(group,c.joints);st.update();
+          ranked.push_back(prism_test::posture_rank::score(st,group,names_.tcp,keys,c.change));
+        }
+        prism_test::posture_rank::sort(ranked,min_sigma_);
+        for(size_t i=0;i<ranked.size();++i)
+          RCLCPP_INFO(n_->get_logger(),"RIGHT CANDIDATE RANK: %zu/%zu key_sigma=%.4f key_margin=%.4f rad change=%.2f rad",
+            i+1,ranked.size(),ranked[i].sigma,ranked[i].margin,ranked[i].change);
+        size_t rehearsed=0;
+        for(const auto & r:ranked) {
+          if(stage_!="pick" && carry_qualified) break;
+          ++rehearsed;
+          if(feasible(base,r.state)) {std::vector<double> q;r.state.copyJointGroupPositions(group,q);postures.push_back({q,r.change});}
+        }
+        RCLCPP_INFO(n_->get_logger(),"RIGHT CANDIDATE RANK: rehearsed %zu of %zu, qualified %zu",rehearsed,ranked.size(),postures.size());
+      }
+      // Ranked candidates exhausted: the original sampling search (up to 24 seeds).
       if(postures.empty()) postures=right_.validIks(pre,.07,"RIGHT PRISM PICK",feasible);
       if(postures.empty() && !low_sigma.joints.empty()) {
         // Every qualified posture came close to a singularity: keep the best of

@@ -9,6 +9,23 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory, get_package_prefix
+
+# Left pregrasp postures that passed the full rehearsal with a carry margin of
+# at least 0.10 rad in earlier Gazebo runs. They are only IK starting points:
+# the node re-solves IK, rehearses the whole transfer again and falls back to
+# the normal search when the seed does not qualify. FR3_PROFILE_SEED_* wins.
+KNOWN_PREGRASP_SEEDS = {
+    ('cylinder40', 's1r3c2'): '0.92315837628583597 -0.016765930305923389 -0.52598174258273189 '
+                              '-2.8948291142448297 1.9540095354995679 1.6784317735587877 1.0240683297976765',
+    ('cube40', 's1r4c1'): '-0.067545868768255621 1.0207393723571012 0.28585307729270476 '
+                          '-1.7897485904224442 1.5683045595198342 1.827684624593767 1.1250933394428206',
+}
+
+# Right pregrasp postures (table pickup) keyed by object profile and shelf
+# target, from RIGHT PREGRASP SEED CANDIDATE lines of successful Gazebo runs.
+# Same rules as above; FR3_PROFILE_RIGHT_SEED_* wins.
+KNOWN_RIGHT_PREGRASP_SEEDS = {
+}
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, RegisterEventHandler, LogInfo, EmitEvent, TimerAction
 from launch.event_handlers import OnProcessExit, OnProcessStart, OnShutdown
@@ -260,9 +277,10 @@ def setup(context):
             forecast['pipeline_stop'] = staging[index]
         if paired_left:
             key = f"FR3_PROFILE_SEED_{task['object_profile']}_{task['source']}"
-            if key in os.environ:
+            text = os.environ.get(key, KNOWN_PREGRASP_SEEDS.get((task['object_profile'], task['source'])))
+            if text:
                 try:
-                    seed = [float(v) for v in os.environ[key].split()]
+                    seed = [float(v) for v in text.split()]
                     if len(seed) == 7 and all(math.isfinite(v) for v in seed):
                         forecast['pregrasp_seed'] = seed
                 except ValueError:
@@ -283,8 +301,18 @@ def setup(context):
                                 'table_align_080':os.environ.get('FR3_PROFILE_ALIGN') == '3',
                                 'table_wait_seconds':600 if paired_left else (480 if clear_occupied_table else 60),
                                 'table_gate_service':gate_services[index], **forecast}]))
+        right_seed = {}
+        key = f"FR3_PROFILE_RIGHT_SEED_{task['object_profile']}_{task['target']}"
+        text = os.environ.get(key, KNOWN_RIGHT_PREGRASP_SEEDS.get((task['object_profile'], task['target'])))
+        if text:
+            try:
+                seed = [float(v) for v in text.split()]
+                if len(seed) == 7 and all(math.isfinite(v) for v in seed):
+                    right_seed = {'pregrasp_seed': seed}
+            except ValueError:
+                pass
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
-            parameters=params+[{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
+            parameters=params+[right_seed,{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
                                 'queue_motion_action':paired_action if paired_right else '',
                                 'pipeline_carry':pipeline and paired_right,
                                 'direct_cube':direct_cube,
