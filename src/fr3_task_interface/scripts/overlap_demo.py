@@ -2,16 +2,37 @@
 import argparse
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from fr3_task_interface.inventory import Inventory
 from fr3_task_interface.objects import definition, transfer_profile
 
 
 MIXED_PROFILES = ('prism60', 'cylinder40', 'cube40')
+
+
+def combined_options(environment):
+    """Use the tested motion settings only for the child running the queue."""
+    child = environment.copy()
+    for key in ('TWO_SPEED_ENTRY', 'GEOMETRY_REHEARSAL', 'NULLSPACE_FALLBACK',
+                'LEFT_OBJECT_TIMING', 'DIRECT_RIGHT_APPROACH', 'REDUCE_ROUTE_TIMING',
+                'OBJECT_TIMING'):
+        child['FR3_' + key] = '1'
+    for key in ('WRIST_TIMING', 'ACROSS_TIMING', 'ALIGN_TIMING', 'COMPACT_ROUTES',
+                'PREWARM_GATE', 'ADAPTIVE_GATE', 'OMIT_IDLE_CONTACTS', 'IDLE',
+                'PREVIEW_TRANSIT', 'TURN_TIMING', 'FINGERS', 'TWO_STEP', 'SEATING',
+                'PICK_LIFT', 'EMPTY_RETREAT', 'SHELF_EXIT', 'ENTRY'):
+        child['FR3_PROFILE_' + key] = '1'
+    child.update(FR3_PROFILE_LIGHT_GUI='0', FR3_PROFILE_PREVIEW_ENTRY='0',
+                 FR3_PROFILE_ALIGN='3')
+    return child, ['--speed-stage1', '--carry-scale-10', '--reduce-shelf-timing-points',
+                   '--verify', 'fast', '--direct-prism', '--direct-cylinder',
+                   '--direct-cube', '--paired-direct']
 
 
 def prepare(mixed=False, full_rack=False, all_eight=False, lower_pair=False, bottom=False):
@@ -138,6 +159,9 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False, mixe
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--headless', action='store_true')
+    parser.add_argument('--combined', action='store_true',
+                        help='Birleşik hız profilini hızlı doğrulamayla kullan')
+    parser.add_argument('--nvidia', action='store_true', help='WSL için NVIDIA grafik ön kontrolü')
     rack = parser.add_mutually_exclusive_group()
     rack.add_argument('--full-rack', action='store_true', help='sekiz dolu bölmeden üç nesne seç ve kalan beşini izle')
     rack.add_argument('--all-eight', action='store_true', help='sekiz nesneyi aynı numaralı hedeflere taşı')
@@ -147,6 +171,16 @@ def main():
     parser.add_argument('--pipeline', action='store_true')
     parser.add_argument('--early-table', action='store_true', help='iki aşamalı masa iznini dene')
     args = parser.parse_args()
+    if args.nvidia and args.headless:
+        parser.error('--nvidia yalnızca grafik arayüzle kullanılabilir.')
+    env = None
+    if args.nvidia:
+        from profile_pair import graphics_environment
+        env, renderer = graphics_environment(True)
+        if renderer:
+            print('Grafik ön kontrolü —', renderer, flush=True)
+    if args.combined:
+        args.early_table = True
     if args.full_rack or args.all_eight or args.bottom_three:
         args.mixed = True
     if args.lower_pair and args.mixed:
@@ -172,12 +206,17 @@ def main():
         command.append('--pipeline')
     if args.early_table:
         command.append('--early-table')
+    if args.combined:
+        env, options = combined_options(os.environ if env is None else env)
+        command.extend(options)
+        print('Birleşik hız profili açık — hızlı doğrulama', flush=True)
     watch = nullcontext(None)
     if args.full_rack:
         from idle_watch import observe
         watch = observe(run,data)
+    start = time.monotonic()
     with watch as event, (run / 'run.log').open('w', buffering=1) as log, subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env) as process:
         try:
             for line in process.stdout:
                 log.write(line)
@@ -192,7 +231,10 @@ def main():
             for line in process.stdout:
                 log.write(line)
             raise
-        if process.wait():
+        result = process.wait()
+        if args.combined:
+            print(f'Geçen süre {time.monotonic()-start:.1f} s')
+        if result:
             raise SystemExit(f'Deneme başarısız. Ayrıntılar {run}/run.log')
     report, = run.glob('simulation_runs/*/report.json')
     count = 2 if args.lower_pair else (8 if args.all_eight else 3)

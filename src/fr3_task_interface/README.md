@@ -726,6 +726,25 @@ bu değişkeni kullanmayın. `ENTRY TIMING RECOVERED` yeni hesabın kabul
 edildiğini, `PRISM TIMING FALLBACK` parçalı yönteme geçildiğini gösterir.
 Rapor bu olayları sol ve sağ kol için ayrı sayar.
 
+## Combined transfer profile
+
+From the workspace root with ROS and the matching workspace sourced, run
+
+```bash
+python3 src/fr3_task_interface/scripts/overlap_demo.py --bottom-three --combined
+```
+
+This runs the prism, cylinder and cube from r3c1, r3c2 and r4c1 to the
+same cells on shelf 2. Each session creates a private inventory under
+`log/`. The profile enables pipelined pickups, early table access, object
+timing, geometry rehearsal, direct approaches and fast verification.
+Omit `--combined` to retain the original demo settings.
+
+Add `--nvidia` for the optional WSL graphics probe or `--headless` for
+server-only operation. The profile only changes the child environment.
+Elapsed wall time includes launch and shutdown. The reported task duration
+comes from the queue report. Compare like durations across runs.
+
 ## Test
 
 ```bash

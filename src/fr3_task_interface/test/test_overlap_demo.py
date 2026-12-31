@@ -9,6 +9,21 @@ demo = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'ove
 
 
 class OverlapDemoTest(unittest.TestCase):
+    def test_combined_profile_is_scoped_to_child(self):
+        original = {'PATH': '/bin', 'FR3_PROFILE_ENTRY': '0'}
+        child, options = demo['combined_options'](original)
+        self.assertEqual(original, {'PATH': '/bin', 'FR3_PROFILE_ENTRY': '0'})
+        self.assertEqual(child['PATH'], '/bin')
+        self.assertNotIn('GALLIUM_DRIVER', child)
+        self.assertEqual(child['FR3_PROFILE_ENTRY'], '1')
+        self.assertEqual(child['FR3_PROFILE_ALIGN'], '3')
+        self.assertEqual(child['FR3_PROFILE_PREVIEW_ENTRY'], '0')
+        self.assertEqual(child['FR3_LEFT_OBJECT_TIMING'], '1')
+        self.assertEqual(child['FR3_OBJECT_TIMING'], '1')
+        self.assertIn('--carry-scale-10', options)
+        self.assertIn('--paired-direct', options)
+        self.assertEqual(options[options.index('--verify') + 1], 'fast')
+
     def test_lower_pair_recreates_obstacles_without_completed_tasks(self):
         full = demo['prepare'](all_eight=True)
         pair = demo['prepare'](lower_pair=True)
