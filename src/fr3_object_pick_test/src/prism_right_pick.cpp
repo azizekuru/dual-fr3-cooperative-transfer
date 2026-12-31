@@ -24,6 +24,7 @@
 #include "left_park_evidence.hpp"
 #include "sim_deadline.hpp"
 #include "jacobian_metrics.hpp"
+#include "object_timing.hpp"
 namespace fc=fr3_cooperative_control;
 using fc::Pose;using fc::Wall;using fc::require;
 using namespace std::chrono_literals;
@@ -129,6 +130,8 @@ class RightPick {
   bool direct_right_approach_=false;
   bool geometry_rehearsal_=false;
   bool reduce_route_timing_=false;
+  bool object_timing_=false;
+  prism_test::object_timing::Limits object_limits_;
   bool compact_routes_=false;
   // Smallest Jacobian singular value along the rehearsed paths of one posture.
   prism_test::jacobian::SigmaWatch sigma_watch_;
@@ -248,7 +251,7 @@ class RightPick {
   // and reject any result that leaves the original Cartesian path.
   bool tryShelfTiming(fc::ArmMotion & motion,const Scene & s,const Pose & target,double scale,
                       const robot_trajectory::RobotTrajectory & raw,robot_trajectory::RobotTrajectory & t,
-                      bool wrist,bool turn,bool general=false) {
+                      bool wrist,bool turn,bool general=false,bool object_limited=false) {
     if(raw.getWayPointCount()<9) return false;
     const Eigen::Vector3d start=raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).translation();
     const Eigen::Vector3d direction=fc::point(target)-start;
@@ -271,7 +274,28 @@ class RightPick {
       candidate.addSuffixWayPoint(raw.getWayPoint(last),0);
       const size_t timing_points=candidate.getWayPointCount();
       try {
-        require(motion.timeWithRetry(candidate,scale,true),"Timing failed on reduced waypoints");
+        bool object_timed=false;
+        if(object_limited) {
+          // Same waypoints; only the velocity/acceleration scales change. The
+          // corridor and scene checks below apply to the result unchanged.
+          const auto & first=candidate.getFirstWayPoint();
+          const auto * tcp_link=first.getLinkModel(names_.tcp);
+          Eigen::Vector3d box=Eigen::Vector3d::Zero();
+          if(first.hasAttachedBody(object_id_))
+            box=first.getGlobalLinkTransform(tcp_link).inverse()*
+              first.getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front().translation();
+          robot_trajectory::RobotTrajectory faster(candidate.getRobotModel(),names_.group);
+          const auto r=prism_test::object_timing::retime(candidate,scale,object_limits_,candidate.getGroup(),tcp_link,box,faster);
+          if(r.ok) {
+            candidate=std::move(faster);object_timed=true;
+            RCLCPP_INFO(n_->get_logger(),"OBJECT TIMING: %s %.2f -> %.2f sim s (velocity scale %.3f, acceleration scale %.3f); "
+              "object peaks v=%.3f m/s w=%.3f rad/s a=%.3f m/s2 alpha=%.3f rad/s2",label,r.before.duration,r.after.duration,
+              r.velocity_scale,r.acceleration_scale,r.after.v,r.after.w,r.after.a,r.after.alpha);
+          } else {
+            RCLCPP_INFO(n_->get_logger(),"OBJECT TIMING SKIPPED: %s keeps scale %.3f (no faster timing within the object limits)",label,scale);
+          }
+        }
+        if(!object_timed) require(motion.timeWithRetry(candidate,scale,true),"Timing failed on reduced waypoints");
         const auto & joints=candidate.getGroup()->getVariableNames();
         auto sample=candidate.getFirstWayPoint();
         double previous_ratio=-.001;
@@ -351,7 +375,7 @@ class RightPick {
     const bool wrist=reduce_wrist_timing_ && wrist_probe;
     const bool general=route_leg && reduce_route_timing_;
     const bool reduced=carry_path && (wrist || general || (reduce_shelf_timing_points_ && (straight_transit || turn))) &&
-      tryShelfTiming(motion,s,target,scale,raw,t,wrist,turn,general);
+      tryShelfTiming(motion,s,target,scale,raw,t,wrist,turn,general,transit && object_timing_ && &motion==&right_);
     if(compact_routes_ && !reduced) {
       const auto before=prism_test::RouteProfile::Clock::now();
       t=robot_trajectory::RobotTrajectory(raw,true);
@@ -937,6 +961,17 @@ public:
     geometry_rehearsal_=prism_test::geometryRehearsal(n_);
     if(!n_->has_parameter("reduce_route_timing")) n_->declare_parameter("reduce_route_timing",false);
     reduce_route_timing_=n_->get_parameter("reduce_route_timing").as_bool();
+    if(!n_->has_parameter("object_limited_timing")) n_->declare_parameter("object_limited_timing",false);
+    if(!n_->has_parameter("object_accel_limit")) n_->declare_parameter("object_accel_limit",.10);
+    if(!n_->has_parameter("object_angular_accel_limit")) n_->declare_parameter("object_angular_accel_limit",.30);
+    object_timing_=n_->get_parameter("object_limited_timing").as_bool();
+    object_limits_.a=n_->get_parameter("object_accel_limit").as_double();
+    object_limits_.alpha=n_->get_parameter("object_angular_accel_limit").as_double();
+    require(object_limits_.a>0 && object_limits_.a<=.30 && object_limits_.alpha>0 && object_limits_.alpha<=1.,
+      "Invalid object acceleration limits");
+    require(!object_timing_ || reduce_route_timing_,"object_limited_timing needs reduce_route_timing");
+    if(object_timing_) RCLCPP_INFO(n_->get_logger(),"OBJECT LIMITED TIMING ENABLED: shelf transit legs; object v<=%.2f m/s w<=%.2f rad/s "
+      "a<=%.2f m/s2 alpha<=%.2f rad/s2",object_limits_.v,object_limits_.w,object_limits_.a,object_limits_.alpha);
     reduce_turn_timing_=n_->has_parameter("reduce_turn_timing") && n_->get_parameter("reduce_turn_timing").as_bool();
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     min_sigma_=prism_test::jacobian::minSigmaParameter(n_);

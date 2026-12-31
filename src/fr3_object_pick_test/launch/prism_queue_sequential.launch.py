@@ -233,6 +233,7 @@ def setup(context):
                             'faster_grasp_entry': os.environ.get('FR3_PROFILE_ENTRY') == '1',
                             'two_speed_grasp_entry': os.environ.get('FR3_TWO_SPEED_ENTRY') == '1',
                             'geometry_rehearsal': os.environ.get('FR3_GEOMETRY_REHEARSAL') == '1',
+                            'null_space_fallback': os.environ.get('FR3_NULLSPACE_FALLBACK') == '1',
                             'preview_transit': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_TRANSIT') == '1',
                             'preview_entry': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_ENTRY') == '1',
                             'reduce_turn_timing': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_TURN_TIMING') == '1',
@@ -295,7 +296,8 @@ def setup(context):
                                 'reduce_wrist_timing':os.environ.get('FR3_PROFILE_WRIST_TIMING') == '1',
                                 'reuse_checked_shelf_route':reuse_shelf_route,
                                 'direct_right_approach':os.environ.get('FR3_DIRECT_RIGHT_APPROACH') == '1',
-                                'reduce_route_timing':os.environ.get('FR3_REDUCE_ROUTE_TIMING') == '1'}]))
+                                'reduce_route_timing':os.environ.get('FR3_REDUCE_ROUTE_TIMING') == '1',
+                                'object_limited_timing':os.environ.get('FR3_OBJECT_TIMING') == '1'}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
             parameters=params+[{'right_stage':'pick'}]))
     def fail(reason):

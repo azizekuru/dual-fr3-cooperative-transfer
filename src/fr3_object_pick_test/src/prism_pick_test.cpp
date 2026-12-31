@@ -27,6 +27,7 @@
 #include "table_gate_latch.hpp"
 #include "sim_deadline.hpp"
 #include "jacobian_metrics.hpp"
+#include "null_space_path.hpp"
 namespace fc = fr3_cooperative_control;
 using namespace std::chrono_literals;
 using fc::require;
@@ -136,6 +137,7 @@ class Test {
   double lift_scale_=.02;
   prism_test::TwoSpeedEntry two_speed_entry_;
   bool geometry_rehearsal_=false;
+  bool null_space_fallback_=false;
   bool compact_routes_=false;
   // Smallest Jacobian singular value along the rehearsed paths of one posture.
   prism_test::jacobian::SigmaWatch sigma_watch_;
@@ -266,8 +268,22 @@ class Test {
     std::vector<moveit::core::RobotStatePtr> * entry_samples=nullptr) {
     prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
-    require(motion_.checkedFinePath(*s,s->getCurrentState(),end,points,.05,true),
-      "Prism collision-checked fine path rejected");
+    if(!motion_.checkedFinePath(*s,s->getCurrentState(),end,points,.05,true)) {
+      require(null_space_fallback_,"Prism collision-checked fine path rejected");
+      // Same line, same per-point checks against the same scene; only the
+      // spare (7th) degree of freedom is used to keep joints off their limits.
+      Eigen::Isometry3d target=Eigen::Isometry3d::Identity();
+      target.translation()=fc::point(end);target.linear()=fc::rotation(end).toRotationMatrix();
+      const auto & current=s->getCurrentState();
+      const auto result=prism_test::null_space::finePath(*s,current,current.getJointModelGroup(names_.group),
+        current.getLinkModel(names_.tcp),target,.05,points);
+      if(!result.ok) {
+        RCLCPP_WARN(n_->get_logger(),"NULL-SPACE FALLBACK FAILED: stopped at %.1f%% of the line: %s",100.*result.done,result.reason.c_str());
+        throw std::runtime_error("Prism collision-checked fine path rejected");
+      }
+      RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK: straight path completed, %zu points, min joint margin %.3f rad, push active on %d steps",
+        points.size(),result.min_margin,result.pushed_steps);
+    }
     profile.fine=prism_test::RouteProfile::Clock::now();
     // The shelf link contains the supporting board as well as the rack. While
     // tolerating that initial touching pair, separately bound the complete prism
@@ -810,6 +826,9 @@ public:
     lift_scale_=prism_test::pickLiftScale(n_);
     two_speed_entry_=prism_test::twoSpeedEntry(n_);
     geometry_rehearsal_=prism_test::geometryRehearsal(n_);
+    if(!n_->has_parameter("null_space_fallback")) n_->declare_parameter("null_space_fallback",false);
+    null_space_fallback_=n_->get_parameter("null_space_fallback").as_bool();
+    if(null_space_fallback_) RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK ENABLED: a stopped straight path is retried with null-space redundancy resolution");
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     min_sigma_=prism_test::jacobian::minSigmaParameter(n_);
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())
