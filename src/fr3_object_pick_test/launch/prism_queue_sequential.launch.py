@@ -276,6 +276,7 @@ def setup(context):
                                 'queue_motion_action':paired_action if paired_left else '',
                                 'early_table':early and paired_left,
                                 'adaptive_gate':adaptive_gate and paired_left,
+                                'object_limited_timing':os.environ.get('FR3_LEFT_OBJECT_TIMING') == '1',
                                 'faster_shelf_exit':os.environ.get('FR3_PROFILE_SHELF_EXIT') == '1',
                                 'faster_table_align':os.environ.get('FR3_PROFILE_ALIGN') == '1',
                                 'table_align_060':os.environ.get('FR3_PROFILE_ALIGN') == '2',

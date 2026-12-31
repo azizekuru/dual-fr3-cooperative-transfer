@@ -28,6 +28,7 @@
 #include "sim_deadline.hpp"
 #include "jacobian_metrics.hpp"
 #include "null_space_path.hpp"
+#include "object_timing.hpp"
 namespace fc = fr3_cooperative_control;
 using namespace std::chrono_literals;
 using fc::require;
@@ -138,6 +139,8 @@ class Test {
   prism_test::TwoSpeedEntry two_speed_entry_;
   bool geometry_rehearsal_=false;
   bool null_space_fallback_=false;
+  bool object_timing_=false;
+  prism_test::object_timing::Limits object_limits_;
   bool compact_routes_=false;
   // Smallest Jacobian singular value along the rehearsed paths of one posture.
   prism_test::jacobian::SigmaWatch sigma_watch_;
@@ -372,8 +375,14 @@ class Test {
     const double angle=orientation.angularDistance(fc::rotation(end));
     const bool straight=reduce_table_timing_points_ && kind==HeldPath::table_carry &&
       prism_test::reduceTableTiming(direction.norm(),direction.z(),angle,across && adaptive_across_timing_);
-    if(!forced && (straight || alignment)) {
-      const char * label=alignment ? "LEFT ALIGN" : "LEFT TABLE";
+    // Object-limited timing (executed held transit paths only): the same reduced
+    // waypoints and the same per-sample corridor and scene checks as below, but
+    // the joint scales come from the object's own speed/acceleration limits.
+    const bool object_held=object_timing_ && execution && !forced &&
+      (kind==HeldPath::shelf_exit || kind==HeldPath::table_carry || kind==HeldPath::table_alignment) &&
+      direction.norm()>.01 && raw.getWayPointCount()>=64 && raw.getFirstWayPoint().hasAttachedBody(object_id_);
+    if(!forced && (straight || alignment || object_held)) {
+      const char * label=kind==HeldPath::table_alignment ? "LEFT ALIGN" : kind==HeldPath::shelf_exit ? "LEFT EXIT" : "LEFT TABLE";
       const auto end_orientation=fc::rotation(end);
       const auto started=Wall::now();
       robot_trajectory::RobotTrajectory candidate(raw.getRobotModel(),names_.group);
@@ -382,7 +391,24 @@ class Test {
       candidate.addSuffixWayPoint(raw.getWayPoint(last),0);
       const size_t timing_points=candidate.getWayPointCount();
       try {
-        require(motion_.timeWithRetry(candidate,scale,true),"Timing failed on reduced waypoints");
+        bool object_timed=false;
+        if(object_held) {
+          const auto & first=candidate.getFirstWayPoint();
+          const auto * tcp_link=first.getLinkModel(names_.tcp);
+          const Eigen::Vector3d box=first.getGlobalLinkTransform(tcp_link).inverse()*
+            first.getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front().translation();
+          robot_trajectory::RobotTrajectory faster(candidate.getRobotModel(),names_.group);
+          const auto r=prism_test::object_timing::retime(candidate,scale,object_limits_,candidate.getGroup(),tcp_link,box,faster);
+          if(r.ok) {
+            candidate=std::move(faster);object_timed=true;
+            RCLCPP_INFO(n_->get_logger(),"OBJECT TIMING: %s %.2f -> %.2f sim s (velocity scale %.3f, acceleration scale %.3f); "
+              "object peaks v=%.3f m/s w=%.3f rad/s a=%.3f m/s2 alpha=%.3f rad/s2",label,r.before.duration,r.after.duration,
+              r.velocity_scale,r.acceleration_scale,r.after.v,r.after.w,r.after.a,r.after.alpha);
+          } else {
+            RCLCPP_INFO(n_->get_logger(),"OBJECT TIMING SKIPPED: %s keeps scale %.3f (no faster timing within the object limits)",label,scale);
+          }
+        }
+        if(!object_timed) require(motion_.timeWithRetry(candidate,scale,true),"Timing failed on reduced waypoints");
         const auto & joints=candidate.getGroup()->getVariableNames();
         auto sample=candidate.getFirstWayPoint();
         double previous_ratio=-.001;
@@ -398,7 +424,9 @@ class Test {
             a.interpolate(b,double(j)/samples,sample);sample.update();validate(sample);
             const auto & tcp=sample.getGlobalLinkTransform(names_.tcp);
             const double ratio=(tcp.translation()-start).dot(direction)/direction.squaredNorm();
-            const auto expected=alignment ? orientation.slerp(ratio,end_orientation) : orientation;
+            // Cartesian interpolation slerps the orientation with the same fraction;
+            // for a constant orientation this equals `orientation`.
+            const auto expected=(alignment || object_held) ? orientation.slerp(ratio,end_orientation) : orientation;
             require(ratio>=previous_ratio-1e-5 && ratio<=1.001 &&
               (tcp.translation()-start-ratio*direction).norm()<.0001 &&
               Eigen::Quaterniond(tcp.rotation()).angularDistance(expected)<.0015,
@@ -829,6 +857,16 @@ public:
     if(!n_->has_parameter("null_space_fallback")) n_->declare_parameter("null_space_fallback",false);
     null_space_fallback_=n_->get_parameter("null_space_fallback").as_bool();
     if(null_space_fallback_) RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK ENABLED: a stopped straight path is retried with null-space redundancy resolution");
+    if(!n_->has_parameter("object_limited_timing")) n_->declare_parameter("object_limited_timing",false);
+    if(!n_->has_parameter("object_accel_limit")) n_->declare_parameter("object_accel_limit",.10);
+    if(!n_->has_parameter("object_angular_accel_limit")) n_->declare_parameter("object_angular_accel_limit",.30);
+    object_timing_=n_->get_parameter("object_limited_timing").as_bool();
+    object_limits_.a=n_->get_parameter("object_accel_limit").as_double();
+    object_limits_.alpha=n_->get_parameter("object_angular_accel_limit").as_double();
+    require(object_limits_.a>0 && object_limits_.a<=.30 && object_limits_.alpha>0 && object_limits_.alpha<=1.,
+      "Invalid object acceleration limits");
+    if(object_timing_) RCLCPP_INFO(n_->get_logger(),"LEFT OBJECT LIMITED TIMING ENABLED: shelf exit, table carry and table alignment; "
+      "object v<=%.2f m/s w<=%.2f rad/s a<=%.2f m/s2 alpha<=%.2f rad/s2",object_limits_.v,object_limits_.w,object_limits_.a,object_limits_.alpha);
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
     min_sigma_=prism_test::jacobian::minSigmaParameter(n_);
     if(n_->has_parameter("faster_empty_retreat") && n_->get_parameter("faster_empty_retreat").as_bool())

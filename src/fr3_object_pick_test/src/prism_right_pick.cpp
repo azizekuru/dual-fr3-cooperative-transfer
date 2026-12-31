@@ -25,6 +25,7 @@
 #include "sim_deadline.hpp"
 #include "jacobian_metrics.hpp"
 #include "object_timing.hpp"
+#include "null_space_path.hpp"
 namespace fc=fr3_cooperative_control;
 using fc::Pose;using fc::Wall;using fc::require;
 using namespace std::chrono_literals;
@@ -129,6 +130,7 @@ class RightPick {
   prism_test::TwoSpeedEntry two_speed_entry_;
   bool direct_right_approach_=false;
   bool geometry_rehearsal_=false;
+  bool null_space_fallback_=false;
   bool reduce_route_timing_=false;
   bool object_timing_=false;
   prism_test::object_timing::Limits object_limits_;
@@ -341,7 +343,22 @@ class RightPick {
     }
     prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
-    require(motion.checkedFinePath(*s,s->getCurrentState(),target,points,.05,true),"Right prism fine path rejected");
+    if(!motion.checkedFinePath(*s,s->getCurrentState(),target,points,.05,true)) {
+      // Only the empty left park lift may use the null-space retry: a previous
+      // null-space table retreat can leave a joint right at the 0.05 rad margin.
+      require(park_lift && null_space_fallback_,"Right prism fine path rejected");
+      Eigen::Isometry3d goal=Eigen::Isometry3d::Identity();
+      goal.translation()=fc::point(target);goal.linear()=fc::rotation(target).toRotationMatrix();
+      const auto & current=s->getCurrentState();
+      const auto result=prism_test::null_space::finePath(*s,current,current.getJointModelGroup(motion.names().group),
+        current.getLinkModel(motion.names().tcp),goal,.05,points);
+      if(!result.ok) {
+        RCLCPP_WARN(n_->get_logger(),"NULL-SPACE FALLBACK FAILED: park lift stopped at %.1f%% of the line: %s",100.*result.done,result.reason.c_str());
+        throw std::runtime_error("Right prism fine path rejected");
+      }
+      RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK: park lift completed, %zu points, min joint margin %.3f rad, push active on %d steps",
+        points.size(),result.min_margin,result.pushed_steps);
+    }
     profile.fine=prism_test::RouteProfile::Clock::now();
     for(const auto & p:points) validate(s,*p,motion.names(),carry_path);
     for(const auto & p:points) sigma_watch_.observe(*p,motion.names().group,motion.names().tcp);
@@ -959,6 +976,8 @@ public:
     if(!n_->has_parameter("direct_right_approach")) n_->declare_parameter("direct_right_approach",false);
     direct_right_approach_=n_->get_parameter("direct_right_approach").as_bool();
     geometry_rehearsal_=prism_test::geometryRehearsal(n_);
+    if(!n_->has_parameter("null_space_fallback")) n_->declare_parameter("null_space_fallback",false);
+    null_space_fallback_=n_->get_parameter("null_space_fallback").as_bool();
     if(!n_->has_parameter("reduce_route_timing")) n_->declare_parameter("reduce_route_timing",false);
     reduce_route_timing_=n_->get_parameter("reduce_route_timing").as_bool();
     if(!n_->has_parameter("object_limited_timing")) n_->declare_parameter("object_limited_timing",false);

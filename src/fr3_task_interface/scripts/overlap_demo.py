@@ -14,11 +14,11 @@ from fr3_task_interface.objects import definition, transfer_profile
 MIXED_PROFILES = ('prism60', 'cylinder40', 'cube40')
 
 
-def prepare(mixed=False, full_rack=False, all_eight=False, lower_pair=False):
-    full_rack = full_rack or all_eight or lower_pair
+def prepare(mixed=False, full_rack=False, all_eight=False, lower_pair=False, bottom=False):
+    full_rack = full_rack or all_eight or lower_pair or bottom
     mixed = mixed or full_rack
     data = Inventory.initial_state('mixed' if mixed else 'cubes')
-    cells = ('r3c1', 'r3c2', 'r2c1')
+    cells = ('r3c1', 'r3c2', 'r4c1') if bottom else ('r3c1', 'r3c2', 'r2c1')
     for key, slot in data['cells'].items():
         if slot['object_id'] and (not full_rack or key[2:] in cells):
             del data['objects'][slot['object_id']]
@@ -141,12 +141,13 @@ def main():
     rack = parser.add_mutually_exclusive_group()
     rack.add_argument('--full-rack', action='store_true', help='sekiz dolu bölmeden üç nesne seç ve kalan beşini izle')
     rack.add_argument('--all-eight', action='store_true', help='sekiz nesneyi aynı numaralı hedeflere taşı')
+    rack.add_argument('--bottom-three', action='store_true', help='r3c1, r3c2 ve en alt raftaki r4c1 nesnesini aynı hedeflere taşı')
     rack.add_argument('--lower-pair', action='store_true', help='ilk dört hedef doluyken alt sıradaki küp ve prizmayı taşı')
     parser.add_argument('--mixed', action='store_true', help='prizma, silindir ve küple iki aşamalı masa iznini dene')
     parser.add_argument('--pipeline', action='store_true')
     parser.add_argument('--early-table', action='store_true', help='iki aşamalı masa iznini dene')
     args = parser.parse_args()
-    if args.full_rack or args.all_eight:
+    if args.full_rack or args.all_eight or args.bottom_three:
         args.mixed = True
     if args.lower_pair and args.mixed:
         parser.error('--lower-pair kendi nesne sırasını kullanır.')
@@ -158,9 +159,9 @@ def main():
     prefix = 'full_rack_' if args.full_rack else ('mixed_overlap_' if args.mixed else 'three_overlap_')
     if args.lower_pair:
         prefix = 'lower_pair_'
-    run = Path(tempfile.mkdtemp(dir='log', prefix='eight_overlap_' if args.all_eight else prefix)).resolve()
+    run = Path(tempfile.mkdtemp(dir='log', prefix='eight_overlap_' if args.all_eight else ('bottom_three_' if args.bottom_three else prefix))).resolve()
     state = run / 'state.json'
-    data = prepare(args.mixed,args.full_rack,args.all_eight,args.lower_pair)
+    data = prepare(args.mixed,args.full_rack,args.all_eight,args.lower_pair,args.bottom_three)
     state.write_text(json.dumps(data, indent=2))
     print(f'Deneme klasörü {run}', flush=True)
     command = ['ros2', 'run', 'fr3_task_interface', 'task_menu', '--state', str(state),
