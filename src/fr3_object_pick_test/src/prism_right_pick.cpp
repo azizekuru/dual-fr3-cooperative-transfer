@@ -550,21 +550,68 @@ class RightPick {
   void parkLeft() {
     require(!external_left_parking_,"Left parking belongs to the coordinator in external mode");
     left_.checkStartState("LEFT BEFORE RIGHT PRISM PICK");
-    auto s=scene(left_);Pose up=left_.group().getCurrentPose().pose;up.position.z+=.08;
-    auto lift=path(left_,s,up,.08,false,true);const auto raised=lift.getLastWayPoint();
-    auto & g=left_.group();g.setStartState(raised);g.setJointValueTarget(std::vector<double>{0,-.785,0,-2.356,0,1.571,.785});
-    const auto parking=planCheckedRoute(left_,s,raised,"left park","Left parking plan rejected");g.setStartStateToCurrentState();
-    const auto & ready=parking.trajectory.joint_trajectory.points;
-    require(!ready.empty(),"Empty left parking trajectory");
-    RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: lift=%.3f s (%zu points), ready=%.3f s",
-      lift.getDuration(),lift.getWayPointCount(),rclcpp::Duration(ready.back().time_from_start).seconds());
-    execute(left_,lift,false);left_.waitAt(&up,.001,.003);
-    RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK LIFT VERIFIED: returning to ready");
-    execute(left_,parking.trajectory,false);left_.waitAt(nullptr);
+    auto s=scene(left_);auto & g=left_.group();
+    const std::vector<double> ready_pose(prism::LeftParkEvidence::target.begin(),prism::LeftParkEvidence::target.end());
+    // Direct transit goes to the next pregrasp; ready is always the fallback.
+    const auto route=[&](const moveit::core::RobotState & start,const char * when,int attempts)->std::optional<fc::Group::Plan> {
+      if(!left_park_target_.empty()) {
+        try {
+          g.setJointValueTarget(left_park_target_);
+          auto plan=planCheckedRoute(left_,s,start,"left direct transit","Left direct transit plan rejected",attempts);
+          RCLCPP_INFO(n_->get_logger(),"LEFT DIRECT TRANSIT: park goes to the next left pregrasp (%s)",when);
+          return plan;
+        } catch(const std::exception & e) {
+          RCLCPP_WARN(n_->get_logger(),"LEFT DIRECT TRANSIT FALLBACK (%s): %s; trying ready",when,e.what());
+        }
+      }
+      try {
+        g.setJointValueTarget(ready_pose);
+        return planCheckedRoute(left_,s,start,"left park","Left parking plan rejected",attempts);
+      } catch(const std::exception & e) {
+        RCLCPP_WARN(n_->get_logger(),"LEFT PARK ROUTE (%s) rejected: %s",when,e.what());
+      }
+      return std::nullopt;
+    };
+    // The table retreat already cleared the fingers from the placed object:
+    // plan the checked free route from there first, with a short planning
+    // budget. The 8 cm vertical lift is the fallback when no route is found.
+    g.setPlanningTime(2);
+    auto parking=route(s->getCurrentState(),"from the table retreat",1);
+    g.setPlanningTime(10);
+    if(parking) {
+      g.setStartStateToCurrentState();
+      RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: no lift, route=%.3f s",planSeconds(*parking));
+    } else {
+      RCLCPP_WARN(n_->get_logger(),"PRISM LEFT PARK LIFT FALLBACK: no route from the table retreat; lifting 8 cm first");
+      Pose up=g.getCurrentPose().pose;up.position.z+=.08;
+      auto lift=path(left_,s,up,.08,false,true);const auto raised=lift.getLastWayPoint();
+      parking=route(raised,"after the lift",3);g.setStartStateToCurrentState();
+      require(parking.has_value(),"Left parking plan rejected");
+      RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PLAN PASSED: lift=%.3f s (%zu points), route=%.3f s",
+        lift.getDuration(),lift.getWayPointCount(),planSeconds(*parking));
+      execute(left_,lift,false);left_.waitAt(&up,.001,.003);
+      RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK LIFT VERIFIED: moving to the park pose");
+    }
+    require(!parking->trajectory.joint_trajectory.points.empty(),"Empty left parking trajectory");
+    execute(left_,parking->trajectory,false);left_.waitAt(nullptr);
     resting();RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PASSED");
   }
-  void verifyLeftParked() {
-    const auto deadline=Wall::now()+5s;
+  // Park overlap: plan while the park actor brings the left arm to ready.
+  // Snapshots assume ready; the first right motion waits for the verified park.
+  bool plan_during_left_park_=false;
+  // Direct transit: the park may end at the next left pregrasp (ready is the
+  // fallback). Empty when the park targets ready only.
+  std::vector<double> left_park_target_;
+  void awaitLeftPark() {
+    if(!right_.assumingJoints()) return;
+    right_.clearAssumedJoints();
+    const auto begin=Wall::now();
+    verifyLeftParked(120s);
+    RCLCPP_INFO(n_->get_logger(),"LEFT PARK OVERLAP: park verified after %.1f s wait; right motion starts from measured states",
+      std::chrono::duration<double>(Wall::now()-begin).count());
+  }
+  void verifyLeftParked(std::chrono::seconds limit=5s) {
+    const auto deadline=Wall::now()+limit;
     bool ready=false;
     while(rclcpp::ok() && Wall::now()<deadline) {
       {std::lock_guard<std::mutex> lock(left_park_mutex_);
@@ -790,6 +837,7 @@ class RightPick {
     const std::vector<double> ready{0,-.785,0,-2.356,0,1.571,.785};
     bool at_ready=false;
     const auto goReady=[&] {
+      awaitLeftPark();
       g.setJointValueTarget(ready);
       right_.executePlan(fc::PlanOptions{},nullptr,[&](const fc::Group::Plan & plan){
         auto snapshot=scene(right_);checkPlan(right_,snapshot,plan,snapshot->getCurrentState());
@@ -1009,6 +1057,7 @@ class RightPick {
         selected_route_=low_sigma.route;postures.push_back({low_sigma.joints,0});
       }
       if(stage_=="shelf_search" && !postures.empty()) return;
+      if(!postures.empty()) awaitLeftPark();
       for(size_t k=0;k<std::min(postures.size(),fc::ArmMotion::kPostureTries);++k) {
         require(right_.scene().applyCollisionObject(object(initial_,.025)),"Could not inflate prism for free approach");
         try {
@@ -1037,6 +1086,14 @@ public:
     waiting_left_object_=n->get_parameter("waiting_left_object").as_string();
     if(!n->has_parameter("return_after_clearance")) n->declare_parameter("return_after_clearance",false);
     return_after_clearance_=n->get_parameter("return_after_clearance").as_bool();
+    plan_during_left_park_=n->has_parameter("plan_during_left_park") && n->get_parameter("plan_during_left_park").as_bool();
+    if(n->has_parameter("left_park_target")) {
+      left_park_target_=n->get_parameter("left_park_target").as_double_array();
+      require(left_park_target_.size()==7 && std::all_of(left_park_target_.begin(),left_park_target_.end(),[](double v){return std::isfinite(v);}),
+        "Invalid left park target");
+      std::array<double,7> other{};std::copy(left_park_target_.begin(),left_park_target_.end(),other.begin());
+      left_park_evidence_.acceptAlso(other);
+    }
     require(!return_after_clearance_ || !waiting_left_object_.empty(),
       "Clearance return requires another left task");
     require(waiting_left_object_.empty() || (external_left_parking_ && waiting_left_object_!=object_id_),
@@ -1171,6 +1228,11 @@ public:
       require(waiting_left_joints_.size()==7,"Missing waiting left joints");
       left_.checkStartState("LEFT HOLD DURING TABLE CLEARANCE");
       RCLCPP_INFO(n_->get_logger(),"RIGHT TABLE CLEARANCE START: left prism remains attached and left arm stays stationary");
+    } else if(external_left_parking_ && plan_during_left_park_) {
+      right_.assumeJoints(left_names_.group,left_park_target_.empty() ?
+        std::vector<double>(prism::LeftParkEvidence::target.begin(),prism::LeftParkEvidence::target.end()) : left_park_target_);
+      RCLCPP_INFO(n_->get_logger(),"LEFT PARK OVERLAP: planning while the left arm parks; snapshots assume %s until the park is verified",
+        left_park_target_.empty() ? "ready" : "the next left pregrasp (direct transit)");
     } else if(external_left_parking_) verifyLeftParked();else parkLeft();
     pickup();resting();
     if(stage_=="shelf_search") { RCLCPP_INFO(n_->get_logger(),"PRISM SHELF SEARCH COMPLETE: qualified full route; no right grasp or insertion executed");return;}

@@ -21,4 +21,12 @@ int main() {
   e.observe(invalid,still,9,2.8);check(!e.ready(2.8));
   // A gap starts a new settling window.
   e.observe(e.target,still,10,5.);check(!e.ready(5.));
+  // Direct transit: the alternative pose is accepted, other poses are not.
+  LeftParkEvidence d;auto pregrasp=e.target;pregrasp[0]=.9;
+  d.observe(pregrasp,still,1,0);d.observe(pregrasp,still,2,.3);d.observe(pregrasp,still,3,.6);check(!d.ready(.6));
+  d.acceptAlso(pregrasp);
+  d.observe(pregrasp,still,4,1.);d.observe(pregrasp,still,5,1.3);d.observe(pregrasp,still,6,1.6);check(d.ready(1.6));
+  d.observe(d.target,still,7,1.7);d.observe(d.target,still,8,2.);d.observe(d.target,still,9,2.3);check(d.ready(2.3));
+  auto between=pregrasp;between[0]=.45;
+  d.observe(between,still,10,2.4);check(!d.ready(2.4));
 }

@@ -80,7 +80,24 @@ moveit_msgs::msg::PlanningScene ArmMotion::sceneSnapshot()
     Components::LINK_PADDING_AND_SCALING;
   auto future = client->async_send_request(request);
   require(future.wait_for(5s) == std::future_status::ready, "Fine planning scene timed out");
-  return future.get()->scene;
+  auto scene = future.get()->scene;
+  auto & joints = scene.robot_state.joint_state;
+  for (const auto & [name, value] : assumed_) {
+    const auto it = std::find(joints.name.begin(), joints.name.end(), name);
+    require(it != joints.name.end() &&
+      static_cast<size_t>(std::distance(joints.name.begin(), it)) < joints.position.size(),
+      "Assumed joint missing from planning scene: " + name);
+    joints.position[std::distance(joints.name.begin(), it)] = value;
+  }
+  return scene;
+}
+
+void ArmMotion::assumeJoints(const std::string & group, const std::vector<double> & joints)
+{
+  const auto * model = group_->getRobotModel()->getJointModelGroup(group);
+  require(model && model->getVariableNames().size() == joints.size(), "Invalid assumed joints for " + group);
+  assumed_.clear();
+  for (size_t i = 0; i < joints.size(); ++i) {assumed_.emplace_back(model->getVariableNames()[i], joints[i]);}
 }
 
 moveit::core::GroupStateValidityCallbackFn ArmMotion::collisionCheck(

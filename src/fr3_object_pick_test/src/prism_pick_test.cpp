@@ -15,6 +15,7 @@
 #include <shape_msgs/msg/solid_primitive.hpp>
 #include <moveit/robot_state/attached_body.hpp>
 #include "fr3_cooperative_control/arm_motion.hpp"
+#include "left_park_evidence.hpp"
 #include "fr3_cooperative_control/box_tracker.hpp"
 #include "fr3_cooperative_control/contact_monitor.hpp"
 #include "fr3_cooperative_control/controllers.hpp"
@@ -140,6 +141,27 @@ class Test {
   double lift_scale_=.02;
   prism_test::TwoSpeedEntry two_speed_entry_;
   bool geometry_rehearsal_=false;
+  // Park overlap: this node plans while the park actor still brings the left
+  // arm to ready. Snapshots assume ready; the first motion waits for the
+  // physically verified park (fresh, stationary ready state).
+  prism::LeftParkEvidence park_evidence_;
+  std::mutex park_mutex_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr park_sub_;
+  void awaitPark() {
+    if(!motion_.assumingJoints()) return;
+    motion_.clearAssumedJoints();
+    const auto begin=Wall::now();const auto deadline=begin+120s;bool ready=false;
+    while(rclcpp::ok() && Wall::now()<deadline) {
+      {std::lock_guard<std::mutex> lock(park_mutex_);
+        ready=park_evidence_.ready(std::chrono::duration<double>(Wall::now().time_since_epoch()).count());}
+      if(ready) break;
+      std::this_thread::sleep_for(50ms);
+    }
+    require(ready,"Left park overlap: fresh stationary ready state not observed");
+    motion_.checkStartState("PRISM PARKED START");
+    RCLCPP_INFO(n_->get_logger(),"LEFT PARK OVERLAP: park verified after %.1f s wait; planning from the measured ready state",
+      std::chrono::duration<double>(Wall::now()-begin).count());
+  }
   bool null_space_fallback_=false;
   bool object_timing_=false;
   prism_test::object_timing::Limits object_limits_;
@@ -914,6 +936,36 @@ public:
     motion_.setBoxCollisions({{names_.left_finger,true},{names_.right_finger,true},
       {names_.hand,false},{"shelf_1_link",true}});
     hand_.command(false,-1,dims_.x());motion_.checkStartState("PRISM START");
+    if(paired_.enabled() && n_->has_parameter("plan_during_left_park") && n_->get_parameter("plan_during_left_park").as_bool()) {
+      park_sub_=n_->create_subscription<sensor_msgs::msg::JointState>("/joint_states",rclcpp::SensorDataQoS(),
+        [this](sensor_msgs::msg::JointState::ConstSharedPtr message) {
+          std::array<double,7> q{},velocity{};
+          for(size_t i=0;i<7;++i) {
+            const auto it=std::find(message->name.begin(),message->name.end(),"left_fr3v2_joint"+std::to_string(i+1));
+            if(it==message->name.end()) return;
+            const size_t k=std::distance(message->name.begin(),it);
+            if(k>=message->position.size() || k>=message->velocity.size()) return;
+            q[i]=message->position[k];velocity[i]=message->velocity[k];
+          }
+          const int64_t stamp=int64_t(message->header.stamp.sec)*1000000000+message->header.stamp.nanosec;
+          std::lock_guard<std::mutex> lock(park_mutex_);
+          park_evidence_.observe(q,velocity,stamp,std::chrono::duration<double>(Wall::now().time_since_epoch()).count());
+        });
+      const auto & ready=prism::LeftParkEvidence::target;
+      std::vector<double> assumed(ready.begin(),ready.end());
+      if(n_->has_parameter("left_park_target")) {
+        // Direct transit: the park ends at this task's recorded pregrasp
+        // (ready stays the fallback, so both poses are accepted).
+        const auto target=n_->get_parameter("left_park_target").as_double_array();
+        require(target.size()==7,"Invalid left park target");
+        std::array<double,7> other{};std::copy(target.begin(),target.end(),other.begin());
+        {std::lock_guard<std::mutex> lock(park_mutex_);park_evidence_.acceptAlso(other);}
+        assumed=target;
+      }
+      motion_.assumeJoints(names_.group,assumed);
+      RCLCPP_INFO(n_->get_logger(),"LEFT PARK OVERLAP: planning while the left arm parks; snapshots assume %s until the park is verified",
+        n_->has_parameter("left_park_target") ? "the recorded pregrasp (direct transit)" : "ready");
+    }
     if(!paired_.enabled()) {
       g.setJointValueTarget(std::vector<double>{0,-.785,0,-2.356,0,1.571,.785});
       motion_.executePlan(fc::PlanOptions{},nullptr);motion_.waitAt(nullptr);
@@ -1117,6 +1169,7 @@ public:
       }
       RCLCPP_INFO(n_->get_logger(),"PAIRED CARRY SELECTED: qualified=%zu carry_margin=%.5f rad min_sigma=%.4f",qualified.size(),best_margin,best_sigma);
     }
+    awaitPark();
     g.setJointValueTarget(chosen);
     // OMPL is randomised and a plan costs ~0.03 s: execute the shortest of
     // five accepted pregrasp routes instead of the first one.
@@ -1124,7 +1177,27 @@ public:
     EntryPreview preview;
     const bool ahead=paired_.enabled() && n_->has_parameter("preview_entry") &&
       n_->get_parameter("preview_entry").as_bool();
-    if(paired_.enabled()) {
+    // Direct transit: the park may already have brought the arm to the chosen
+    // pregrasp. The paired executor still needs this arm's first goal, so send
+    // a hold; the executor stretches it over the right approach.
+    // Same tolerance as the waitAt(&pre) check that follows.
+    const std::vector<double> now=g.getCurrentJointValues();
+    const auto here=g.getCurrentPose().pose;
+    const double offset=(fc::point(here)-fc::point(pre)).norm();
+    const double turn=fc::rotation(here).angularDistance(fc::rotation(pre));
+    // The rehearsed straight paths start from the chosen posture: the hold is
+    // allowed only on that same IK branch, not merely at the same TCP pose.
+    double branch=now.size()==chosen.size() ? 0. : 1e9;
+    for(size_t i=0;i<now.size() && i<chosen.size();++i) branch=std::max(branch,std::abs(now[i]-chosen[i]));
+    if(paired_.enabled() && n_->has_parameter("left_park_target") && offset<.0009 && turn<.009 && branch<.02) {
+      moveit_msgs::msg::RobotTrajectory hold;
+      hold.joint_trajectory.joint_names=g.getRobotModel()->getJointModelGroup(names_.group)->getVariableNames();
+      require(hold.joint_trajectory.joint_names.size()==now.size(),"Hold trajectory joint mismatch");
+      trajectory_msgs::msg::JointTrajectoryPoint p;p.positions=now;p.velocities.assign(now.size(),0.);p.accelerations.assign(now.size(),0.);
+      hold.joint_trajectory.points.push_back(p);p.time_from_start=rclcpp::Duration::from_seconds(1.);hold.joint_trajectory.points.push_back(p);
+      RCLCPP_INFO(n_->get_logger(),"LEFT DIRECT TRANSIT: already at the pregrasp (%.2f mm, %.4f rad); holding while the right arm approaches",offset*1000,turn);
+      require(paired_.run(g,hold)==moveit::core::MoveItErrorCode::SUCCESS,"Paired hold failed");
+    } else if(paired_.enabled()) {
       motion_.executePlan(shortest,nullptr,[&](const fc::Group::Plan & plan) {
         if(ahead) {
           // The action client alone sends the approach. Planning stays on the

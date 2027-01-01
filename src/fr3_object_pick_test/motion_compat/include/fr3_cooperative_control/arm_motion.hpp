@@ -72,6 +72,12 @@ public:
 
   // Planning scene snapshot from move_group, for local planning/collision probes.
   moveit_msgs::msg::PlanningScene sceneSnapshot();
+  // Planning while another motion still brings an arm to a known final pose:
+  // snapshots report these joints for that group instead of the measured ones.
+  // Only for planning; clear it (and verify the arm is there) before executing.
+  void assumeJoints(const std::string & group, const std::vector<double> & joints);
+  void clearAssumedJoints() {assumed_.clear();}
+  bool assumingJoints() const {return !assumed_.empty();}
   moveit::core::GroupStateValidityCallbackFn collisionCheck(
     const planning_scene::PlanningScene & scene, double min_joint_margin = -1.0);
   // 0.1 mm steps, every step collision-checked, joint jumps < 0.02 rad, optional joint margin.
@@ -194,6 +200,7 @@ private:
   double max_linear_speed_ = 0.0, last_peak_linear_ = 0.0;
   std::function<void()> before_plan_, before_execute_;
   bool adaptive_free_speed_ = false;
+  std::vector<std::pair<std::string, double>> assumed_;
   double slow_velocity_ = 0.15, slow_acceleration_ = 0.10, fast_clearance_ = 0.05;
   std::unique_ptr<Group> group_;
   std::unique_ptr<moveit::planning_interface::PlanningSceneInterface> scene_;

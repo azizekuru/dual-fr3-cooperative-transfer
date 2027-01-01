@@ -193,8 +193,17 @@ private:
     auto state=scene.getCurrentState();
     std::vector<TimedPath> paths;
     double duration=0.;
+    // A declared hold (every point at the start pose) lets one arm stand
+    // while the other moves, e.g. the left arm already parked at its next
+    // pregrasp. It is still collision-checked over the combined timeline.
+    size_t holds=0;
     for(const auto & goal:goals) {
       TimedPath path{goal->get_goal()->trajectory.joint_trajectory};
+      bool hold=true;
+      for(const auto & point:path.trajectory.points)
+        for(size_t i=0;i<point.positions.size() && i<path.trajectory.points.front().positions.size();++i)
+          hold=hold && std::abs(point.positions[i]-path.trajectory.points.front().positions[i])<1e-9;
+      holds+=hold;
       const auto * joints=state.getJointModelGroup(leftArm(path.trajectory) ? "arm_1" : "arm_2");
       require(joints && path.trajectory.joint_names==joints->getVariableNames(),"Queue goal joints do not match a single arm");
       for(size_t i=0;i<path.trajectory.joint_names.size();++i)
@@ -204,6 +213,8 @@ private:
       duration=std::max(duration,path.duration());
       paths.push_back(std::move(path));
     }
+    require(holds<paths.size(),"Every paired goal is a hold");
+    if(holds) RCLCPP_INFO(node_->get_logger(),"PAIRED HOLD: segment=%u one arm stands while the other moves",segment_);
     require(duration>0. && duration<120.,"Queue trajectory duration is out of range");
     for(auto & path:paths) path.scale=duration/path.duration();
     const auto check=[&] {
@@ -252,7 +263,7 @@ private:
       }
       const auto result=execution.get();
       if(result==moveit::core::MoveItErrorCode::SUCCESS) {
-        require(overlap_samples>=3,"Paired pickup and carry did not both move");
+        require(holds || overlap_samples>=3,"Paired pickup and carry did not both move");
         RCLCPP_INFO(node_->get_logger(),"PAIRED PASSED: segment=%u overlap_samples=%u",segment_,overlap_samples);
       }
       return result;

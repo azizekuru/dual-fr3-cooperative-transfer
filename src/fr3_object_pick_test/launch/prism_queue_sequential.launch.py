@@ -205,6 +205,21 @@ def setup(context):
                             name='paired_motion', output='screen', parameters=[moveit.to_dict(),
                             {'use_sim_time': True, 'queue_motion_action': paired_action}]))
     left_nodes,right_nodes,park_nodes = [],[],[]
+    # Park overlap (opt-in): start the next right and left actors together with
+    # the left park. They plan assuming the left arm at ready and wait for the
+    # physically verified park before their first motion.
+    park_overlap = coordinated_parking and os.environ.get('FR3_PARK_OVERLAP') == '1'
+    status['park_overlap'] = park_overlap
+    # Direct left transit (opt-in, with park overlap): between two left tasks
+    # the park ends at the next task's recorded pregrasp instead of ready.
+    # Without a recorded pose, or when that route fails, it parks at ready.
+    direct_transit = park_overlap and os.environ.get('FR3_DIRECT_LEFT_TRANSIT') == '1'
+    status['direct_left_transit'] = direct_transit
+    def transit_pose(index):
+        if not direct_transit or not 0 <= index < len(tasks):
+            return {}
+        pose = pregrasp_seeds.left_seed(seeds, tasks[index]['object_profile'], tasks[index]['source']).get('pregrasp_seed')
+        return {'left_park_target': pose} if pose else {}
     stage_starts = {}
     gate_services = [f'/prism_queue/session_{session}/task_{i}/continue_to_table' for i in range(len(tasks))]
     gate_passed = set()
@@ -283,6 +298,8 @@ def setup(context):
                                 'table_align_060':os.environ.get('FR3_PROFILE_ALIGN') == '2',
                                 'table_align_080':os.environ.get('FR3_PROFILE_ALIGN') == '3',
                                 'table_wait_seconds':600 if paired_left else (480 if clear_occupied_table else 60),
+                                'plan_during_left_park':park_overlap and paired_left,
+                                **(transit_pose(index) if paired_left else {}),
                                 'table_gate_service':gate_services[index], **forecast}]))
         right_seed = pregrasp_seeds.right_seeds(seeds, task['object_profile'], task['target'])
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
@@ -300,9 +317,10 @@ def setup(context):
                                 'reuse_checked_shelf_route':reuse_shelf_route,
                                 'direct_right_approach':enabled('FR3_DIRECT_RIGHT_APPROACH'),
                                 'reduce_route_timing':enabled('FR3_REDUCE_ROUTE_TIMING'),
-                                'object_limited_timing':enabled('FR3_OBJECT_TIMING')}]))
+                                'object_limited_timing':enabled('FR3_OBJECT_TIMING'),
+                                'plan_during_left_park':park_overlap, **transit_pose(index+1)}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
-            parameters=params+[{'right_stage':'pick'}]))
+            parameters=params+[{'right_stage':'pick', **transit_pose(index+1)}]))
     def fail(reason):
         status['status'] = 'failed';status['failure'] = reason
         current = status.get('current_task')
@@ -470,19 +488,26 @@ def setup(context):
             return fail(f'Left stage failed for task {index+1}')
         if (staged_left or (overlap and index > 0)) and index not in gate_passed:
             return fail(f'Left stage ended without coordinator gate confirmation for task {index+1}')
+        if park_overlap:
+            actions = [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}; park overlaps the next actors'),park_nodes[index]]
+            return actions+start_after_park(index)
         return [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}'),park_nodes[index] if coordinated_parking else right_nodes[index]]
-    def after_park(index,event,context):
-        if context.is_shutdown:
-            return []
-        record_stage('park_left',index,event);persist()
-        if event.returncode != 0:
-            return fail(f'Coordinator left parking failed for task {index+1}')
+    def start_after_park(index):
         if overlap and index+1 < len(tasks):
             status['prefetched_task'] = tasks[index+1]['id']
             persist()
             return [LogInfo(msg=f'PAIRED PICKUP: left task {index+2}, right task {index+1}'),
                     right_nodes[index],left_nodes[index+1]] + (start_gate(index+1,approach=True) if early else [])
         return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; starting right actor'),right_nodes[index]]
+    def after_park(index,event,context):
+        if context.is_shutdown:
+            return []
+        record_stage('park_left',index,event);persist()
+        if event.returncode != 0:
+            return fail(f'Coordinator left parking failed for task {index+1}')
+        if park_overlap:
+            return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; next actors already planning')]
+        return start_after_park(index)
     def after_right(index,event,context):
         if context.is_shutdown:
             return []
