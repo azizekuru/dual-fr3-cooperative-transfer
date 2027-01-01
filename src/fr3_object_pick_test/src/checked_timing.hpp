@@ -7,6 +7,7 @@
 #include <string_view>
 #include "fr3_cooperative_control/arm_motion.hpp"
 #include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
+#include "motion_constants.hpp"
 
 namespace prism_test {
 using Validate = std::function<void(const moveit::core::RobotState &)>;
@@ -209,6 +210,31 @@ inline bool twoSpeedEntryTiming(fr3_cooperative_control::ArmMotion & motion,
     return false;
   };
   return twoSpeedEntryTiming(motion.tcp(),time,raw,result,fast_scale,slow_scale,slow_distance,validate,logger);
+}
+
+// Intermediate timing fallback for an already collision-checked straight path.
+// The geometry is unchanged; TOTG is run again at lower fractions of the
+// requested scale (limits::kTimingStepDown) and every result must pass
+// `check`, which throws std::runtime_error on any invalid timed state. Tried
+// before checkedTiming(), whose stop-and-go segments are much slower.
+using CheckTimed = std::function<void(robot_trajectory::RobotTrajectory &)>;
+inline bool stepDownTiming(fr3_cooperative_control::ArmMotion & motion,
+  const robot_trajectory::RobotTrajectory & raw, robot_trajectory::RobotTrajectory & result,
+  double scale, const CheckTimed & check, const rclcpp::Logger & logger, const char * label)
+{
+  for(const double fraction:limits::kTimingStepDown) {
+    robot_trajectory::RobotTrajectory trial(raw,true);
+    if(!motion.timeWithRetry(trial,scale*fraction,true)) continue;
+    try {check(trial);}
+    catch(const std::runtime_error & e) {
+      RCLCPP_INFO(logger,"TIMING STEP DOWN: %s x%.2f rejected: %s",label,fraction,e.what());
+      continue;
+    }
+    RCLCPP_INFO(logger,"TIMING STEP DOWN: %s scale %.3f -> %.3f, %.3f sim s",label,scale,scale*fraction,trial.getDuration());
+    result=std::move(trial);
+    return true;
+  }
+  return false;
 }
 
 inline robot_trajectory::RobotTrajectory checkedTiming(

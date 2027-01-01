@@ -35,11 +35,21 @@ def combined_options(environment):
                    '--direct-cube', '--paired-direct']
 
 
-def prepare(mixed=False, full_rack=False, all_eight=False, lower_pair=False, bottom=False):
-    full_rack = full_rack or all_eight or lower_pair or bottom
+CELLS = tuple(f'r{row}c{col}' for row in range(1, 5) for col in range(1, 3))
+
+
+def cells_argument(text):
+    cells = tuple(c.strip() for c in text.split(',') if c.strip())
+    if len(cells) != 3 or len(set(cells)) != 3 or any(c not in CELLS for c in cells):
+        raise argparse.ArgumentTypeError(f'üç farklı bölme gerekli, seçenekler: {", ".join(CELLS)}')
+    return cells
+
+
+def prepare(mixed=False, full_rack=False, all_eight=False, lower_pair=False, chosen=None):
+    full_rack = full_rack or all_eight or lower_pair or bool(chosen)
     mixed = mixed or full_rack
     data = Inventory.initial_state('mixed' if mixed else 'cubes')
-    cells = ('r3c1', 'r3c2', 'r4c1') if bottom else ('r3c1', 'r3c2', 'r2c1')
+    cells = tuple(chosen) if chosen else ('r3c1', 'r3c2', 'r2c1')
     for key, slot in data['cells'].items():
         if slot['object_id'] and (not full_rack or key[2:] in cells):
             del data['objects'][slot['object_id']]
@@ -166,6 +176,8 @@ def main():
     rack.add_argument('--full-rack', action='store_true', help='sekiz dolu bölmeden üç nesne seç ve kalan beşini izle')
     rack.add_argument('--all-eight', action='store_true', help='sekiz nesneyi aynı numaralı hedeflere taşı')
     rack.add_argument('--bottom-three', action='store_true', help='r3c1, r3c2 ve en alt raftaki r4c1 nesnesini aynı hedeflere taşı')
+    rack.add_argument('--cells', type=cells_argument, metavar='rXcY,rXcY,rXcY',
+                      help='seçilen üç bölmedeki prizma, silindir ve küpü aynı numaralı hedeflere taşı (ör. r1c1,r1c2,r4c2)')
     rack.add_argument('--lower-pair', action='store_true', help='ilk dört hedef doluyken alt sıradaki küp ve prizmayı taşı')
     parser.add_argument('--mixed', action='store_true', help='prizma, silindir ve küple iki aşamalı masa iznini dene')
     parser.add_argument('--pipeline', action='store_true')
@@ -181,7 +193,9 @@ def main():
             print('Grafik ön kontrolü —', renderer, flush=True)
     if args.combined:
         args.early_table = True
-    if args.full_rack or args.all_eight or args.bottom_three:
+    if args.bottom_three:
+        args.cells = ('r3c1', 'r3c2', 'r4c1')
+    if args.full_rack or args.all_eight or args.cells:
         args.mixed = True
     if args.lower_pair and args.mixed:
         parser.error('--lower-pair kendi nesne sırasını kullanır.')
@@ -193,9 +207,9 @@ def main():
     prefix = 'full_rack_' if args.full_rack else ('mixed_overlap_' if args.mixed else 'three_overlap_')
     if args.lower_pair:
         prefix = 'lower_pair_'
-    run = Path(tempfile.mkdtemp(dir='log', prefix='eight_overlap_' if args.all_eight else ('bottom_three_' if args.bottom_three else prefix))).resolve()
+    run = Path(tempfile.mkdtemp(dir='log', prefix='eight_overlap_' if args.all_eight else ('bottom_three_' if args.bottom_three else ('cells_' + '_'.join(args.cells) + '_' if args.cells else prefix)))).resolve()
     state = run / 'state.json'
-    data = prepare(args.mixed,args.full_rack,args.all_eight,args.lower_pair,args.bottom_three)
+    data = prepare(args.mixed,args.full_rack,args.all_eight,args.lower_pair,args.cells)
     state.write_text(json.dumps(data, indent=2))
     print(f'Deneme klasörü {run}', flush=True)
     command = ['ros2', 'run', 'fr3_task_interface', 'task_menu', '--state', str(state),

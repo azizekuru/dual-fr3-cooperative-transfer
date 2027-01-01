@@ -14,6 +14,7 @@
 #include <moveit_msgs/msg/collision_object.hpp>
 #include <shape_msgs/msg/solid_primitive.hpp>
 #include <moveit/collision_detection/collision_common.hpp>
+#include <moveit/robot_state/conversions.hpp>
 #include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit/trajectory_processing/time_optimal_trajectory_generation.hpp>
 #include <moveit_msgs/srv/get_planning_scene.hpp>
@@ -721,6 +722,52 @@ double ArmMotion::limitTcpAngularSpeed(moveit_msgs::msg::RobotTrajectory & traje
   return k;
 }
 
+void ArmMotion::setAdaptiveFreeSpeed(bool enabled, double slow_velocity, double slow_acceleration,
+  double fast_clearance)
+{
+  require(slow_velocity > 0 && slow_velocity <= 1 && slow_acceleration > 0 && slow_acceleration <= 1 &&
+    fast_clearance > 0, "Invalid adaptive free-speed parameters");
+  adaptive_free_speed_ = enabled;slow_velocity_ = slow_velocity;
+  slow_acceleration_ = slow_acceleration;fast_clearance_ = fast_clearance;
+}
+
+void ArmMotion::adaptFreeSpeed(Group::Plan & plan)
+{
+  if (!adaptive_free_speed_ || plan.trajectory.joint_trajectory.points.size() < 2) {return;}
+  auto scene = std::make_shared<planning_scene::PlanningScene>(group_->getRobotModel());
+  require(scene->setPlanningSceneMsg(sceneSnapshot()), "Adaptive free-speed scene import failed");
+  auto start = scene->getCurrentState();
+  moveit::core::robotStateMsgToRobotState(plan.start_state, start);
+  robot_trajectory::RobotTrajectory route(group_->getRobotModel(), names_.group);
+  route.setRobotTrajectoryMsg(start, plan.trajectory);
+  collision_detection::DistanceRequest request;
+  request.group_name = names_.group;
+  request.enableGroup(group_->getRobotModel());
+  request.acm = &scene->getAllowedCollisionMatrix();
+  double world = std::numeric_limits<double>::infinity(), robot = world;
+  const size_t count = route.getWayPointCount();
+  for (size_t i = 0; i < count; i = (i + 2 < count || i + 1 == count) ? i + 2 : count - 1) {
+    auto state = route.getWayPoint(i);state.update();
+    collision_detection::DistanceResult to_world, to_robot;
+    scene->getCollisionEnv()->distanceRobot(request, to_world, state);
+    scene->getCollisionEnv()->distanceSelf(request, to_robot, state);
+    world = std::min(world, to_world.minimum_distance.distance);
+    robot = std::min(robot, to_robot.minimum_distance.distance);
+  }
+  const double clearance = std::min(world, robot);
+  const double fast_s = planDuration(plan);
+  if (clearance >= fast_clearance_) {
+    RCLCPP_INFO(node_->get_logger(), "ADAPTIVE FREE SPEED: fast, clearance %.3f m (world %.3f, robot %.3f), %.2f s",
+      clearance, world, robot, fast_s);
+    return;
+  }
+  trajectory_processing::TimeOptimalTrajectoryGeneration timing;
+  require(timing.computeTimeStamps(route, slow_velocity_, slow_acceleration_), "Adaptive free-speed retiming failed");
+  route.getRobotTrajectoryMsg(plan.trajectory);
+  RCLCPP_INFO(node_->get_logger(), "ADAPTIVE FREE SPEED: slow, clearance %.3f m (world %.3f, robot %.3f) < %.3f, %.2f -> %.2f s",
+    clearance, world, robot, fast_clearance_, fast_s, planDuration(plan));
+}
+
 void ArmMotion::executePlan(const PlanOptions & options, const Accept & accept, const Run & run)
 {
   Group::Plan plan;int accepted = 0;double best = 0;
@@ -729,7 +776,7 @@ void ArmMotion::executePlan(const PlanOptions & options, const Accept & accept, 
     if (options.clamp_start) {setClampedStartState();} else {group_->setStartStateToCurrentState();}
     Group::Plan candidate;
     if (group_->plan(candidate) == moveit::core::MoveItErrorCode::SUCCESS &&
-      (!accept || accept(candidate)))
+      (adaptFreeSpeed(candidate), true) && (!accept || accept(candidate)))
     {
       const double cost = options.cost ? options.cost(candidate) : planDuration(candidate);
       durations.push_back(cost);

@@ -1,5 +1,7 @@
 #pragma once
 #include "seating_step.hpp"
+#include "motion_constants.hpp"
+#include "fr3_cooperative_control/arm_motion.hpp"
 #include <chrono>
 #include <stdexcept>
 
@@ -122,17 +124,31 @@ inline bool speedStage1(const rclcpp::Node::SharedPtr & node) {
 }
 // Only empty-hand approach, ready and parking plans use MoveGroup planning.
 // Fine paths and held-object paths have their own explicit timing.
+// adaptive_free_speed: plan with the fast scaling and let ArmMotion slow a
+// route down when it passes closer than limits::kFreeFastClearance.
 inline void configureFreeMotion(const rclcpp::Node::SharedPtr & node,
-                                moveit::planning_interface::MoveGroupInterface & group) {
+                                fr3_cooperative_control::ArmMotion & motion) {
+  namespace L=prism_test::limits;
+  auto & group=motion.group();
   if(!node->has_parameter("faster_free_motion"))
     node->declare_parameter("faster_free_motion",false);
+  if(!node->has_parameter("adaptive_free_speed"))
+    node->declare_parameter("adaptive_free_speed",false);
   const bool fast=node->get_parameter("faster_free_motion").as_bool();
+  const bool adaptive=node->get_parameter("adaptive_free_speed").as_bool();
   const bool stage1=speedStage1(node);
-  const double velocity=stage1 ? .45 : (fast ? .30 : .15);
-  const double acceleration=stage1 ? .30 : (fast ? .20 : .10);
+  // Open-space scaling: speed_stage1 (combined profile) > faster_free_motion /
+  // adaptive > the original slow scaling. With adaptive_free_speed every route
+  // that passes closer than kFreeFastClearance falls back to the slow scaling,
+  // whichever open-space scaling is selected.
+  double velocity=stage1 ? L::kFreeStage1Velocity : ((fast || adaptive) ? L::kFreeFastVelocity : L::kFreeSlowVelocity);
+  double acceleration=stage1 ? L::kFreeStage1Acceleration : ((fast || adaptive) ? L::kFreeFastAcceleration : L::kFreeSlowAcceleration);
+  const bool adapting=adaptive;
+  motion.setAdaptiveFreeSpeed(adapting,L::kFreeSlowVelocity,L::kFreeSlowAcceleration,L::kFreeFastClearance);
   group.setMaxVelocityScalingFactor(velocity);
   group.setMaxAccelerationScalingFactor(acceleration);
-  RCLCPP_INFO(node->get_logger(),"FREE MOTION: group=%s velocity=%.2f acceleration=%.2f",
-              group.getName().c_str(),velocity,acceleration);
+  RCLCPP_INFO(node->get_logger(),"FREE MOTION: group=%s velocity=%.2f acceleration=%.2f%s",
+              group.getName().c_str(),velocity,acceleration,
+              adapting ? " (adaptive: 0.15/0.10 when clearance < 0.05 m)" : "");
 }
 }

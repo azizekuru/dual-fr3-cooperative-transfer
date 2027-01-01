@@ -10,22 +10,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from ament_index_python.packages import get_package_share_directory, get_package_prefix
 
-# Left pregrasp postures that passed the full rehearsal with a carry margin of
-# at least 0.10 rad in earlier Gazebo runs. They are only IK starting points:
-# the node re-solves IK, rehearses the whole transfer again and falls back to
-# the normal search when the seed does not qualify. FR3_PROFILE_SEED_* wins.
-KNOWN_PREGRASP_SEEDS = {
-    ('cylinder40', 's1r3c2'): '0.92315837628583597 -0.016765930305923389 -0.52598174258273189 '
-                              '-2.8948291142448297 1.9540095354995679 1.6784317735587877 1.0240683297976765',
-    ('cube40', 's1r4c1'): '-0.067545868768255621 1.0207393723571012 0.28585307729270476 '
-                          '-1.7897485904224442 1.5683045595198342 1.827684624593767 1.1250933394428206',
-}
-
-# Right pregrasp postures (table pickup) keyed by object profile and shelf
-# target, from RIGHT PREGRASP SEED CANDIDATE lines of successful Gazebo runs.
-# Same rules as above; FR3_PROFILE_RIGHT_SEED_* wins.
-KNOWN_RIGHT_PREGRASP_SEEDS = {
-}
+# Optimizations validated in Gazebo are on by default; FR3_<NAME>=0 turns one off.
+def enabled(name):
+    return os.environ.get(name, '1') != '0'
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, RegisterEventHandler, LogInfo, EmitEvent, TimerAction
 from launch.event_handlers import OnProcessExit, OnProcessStart, OnShutdown
@@ -33,6 +20,8 @@ from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, EnvironmentVariable
 from launch_ros.actions import Node
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pregrasp_seeds
 from fr3_task_interface.storage import write_json
 from fr3_task_interface.inventory import Inventory, InventoryError
 from fr3_task_interface.objects import transfer_profile
@@ -45,6 +34,7 @@ from prism_queue_scene import queue_inventory, scene_objects, object_model
 
 
 def setup(context):
+    seeds = pregrasp_seeds.load()
     legacy = legacy_module();legacy.refuse_running_simulation()
     source = Path(LaunchConfiguration('state').perform(context)).expanduser().resolve()
     report = Path(LaunchConfiguration('report').perform(context)).expanduser().resolve()
@@ -248,9 +238,10 @@ def setup(context):
         _,params,_,_,_,_,center,surface = generate(int(task['source'][3]),int(task['source'][5]),int(task['target'][3]),int(task['target'][5]),task['object_id'],task['object_profile'])
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
                             'faster_grasp_entry': os.environ.get('FR3_PROFILE_ENTRY') == '1',
-                            'two_speed_grasp_entry': os.environ.get('FR3_TWO_SPEED_ENTRY') == '1',
-                            'geometry_rehearsal': os.environ.get('FR3_GEOMETRY_REHEARSAL') == '1',
-                            'null_space_fallback': os.environ.get('FR3_NULLSPACE_FALLBACK') == '1',
+                            'two_speed_grasp_entry': enabled('FR3_TWO_SPEED_ENTRY'),
+                            'geometry_rehearsal': enabled('FR3_GEOMETRY_REHEARSAL'),
+                            'null_space_fallback': enabled('FR3_NULLSPACE_FALLBACK'),
+                            'adaptive_free_speed': enabled('FR3_ADAPTIVE_FREE_SPEED'),
                             'preview_transit': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_TRANSIT') == '1',
                             'preview_entry': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_ENTRY') == '1',
                             'reduce_turn_timing': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_TURN_TIMING') == '1',
@@ -276,15 +267,7 @@ def setup(context):
             staging[index] = [center[0] + (tx-center[0])*(stop_y-start_y)/(ty-start_y), stop_y, tz]
             forecast['pipeline_stop'] = staging[index]
         if paired_left:
-            key = f"FR3_PROFILE_SEED_{task['object_profile']}_{task['source']}"
-            text = os.environ.get(key, KNOWN_PREGRASP_SEEDS.get((task['object_profile'], task['source'])))
-            if text:
-                try:
-                    seed = [float(v) for v in text.split()]
-                    if len(seed) == 7 and all(math.isfinite(v) for v in seed):
-                        forecast['pregrasp_seed'] = seed
-                except ValueError:
-                    pass
+            forecast.update(pregrasp_seeds.left_seed(seeds, task['object_profile'], task['source']))
         left_nodes.append(Node(package='fr3_object_pick_test',executable='prism_pick_test',name=f'queue_left_{index}',output='screen',
             parameters=params+[{'source_center':center,'support_z':surface,'stage':'table_place','force_timing_fallback':False,
                                 'reduce_table_timing_points':reduce_table_timing_points,
@@ -294,23 +277,14 @@ def setup(context):
                                 'queue_motion_action':paired_action if paired_left else '',
                                 'early_table':early and paired_left,
                                 'adaptive_gate':adaptive_gate and paired_left,
-                                'object_limited_timing':os.environ.get('FR3_LEFT_OBJECT_TIMING') == '1',
+                                'object_limited_timing':enabled('FR3_LEFT_OBJECT_TIMING'),
                                 'faster_shelf_exit':os.environ.get('FR3_PROFILE_SHELF_EXIT') == '1',
                                 'faster_table_align':os.environ.get('FR3_PROFILE_ALIGN') == '1',
                                 'table_align_060':os.environ.get('FR3_PROFILE_ALIGN') == '2',
                                 'table_align_080':os.environ.get('FR3_PROFILE_ALIGN') == '3',
                                 'table_wait_seconds':600 if paired_left else (480 if clear_occupied_table else 60),
                                 'table_gate_service':gate_services[index], **forecast}]))
-        right_seed = {}
-        key = f"FR3_PROFILE_RIGHT_SEED_{task['object_profile']}_{task['target']}"
-        text = os.environ.get(key, KNOWN_RIGHT_PREGRASP_SEEDS.get((task['object_profile'], task['target'])))
-        if text:
-            try:
-                seed = [float(v) for v in text.split()]
-                if len(seed) == 7 and all(math.isfinite(v) for v in seed):
-                    right_seed = {'pregrasp_seed': seed}
-            except ValueError:
-                pass
+        right_seed = pregrasp_seeds.right_seeds(seeds, task['object_profile'], task['target'])
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
             parameters=params+[right_seed,{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
                                 'queue_motion_action':paired_action if paired_right else '',
@@ -324,9 +298,9 @@ def setup(context):
                                 'reduce_shelf_timing_points':reduce_timing,
                                 'reduce_wrist_timing':os.environ.get('FR3_PROFILE_WRIST_TIMING') == '1',
                                 'reuse_checked_shelf_route':reuse_shelf_route,
-                                'direct_right_approach':os.environ.get('FR3_DIRECT_RIGHT_APPROACH') == '1',
-                                'reduce_route_timing':os.environ.get('FR3_REDUCE_ROUTE_TIMING') == '1',
-                                'object_limited_timing':os.environ.get('FR3_OBJECT_TIMING') == '1'}]))
+                                'direct_right_approach':enabled('FR3_DIRECT_RIGHT_APPROACH'),
+                                'reduce_route_timing':enabled('FR3_REDUCE_ROUTE_TIMING'),
+                                'object_limited_timing':enabled('FR3_OBJECT_TIMING')}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
             parameters=params+[{'right_stage':'pick'}]))
     def fail(reason):
@@ -430,7 +404,8 @@ def setup(context):
         params = params + [{'faster_free_motion': faster_free, 'fast_verify': verify_mode == 'fast',
                             'speed_stage1': speed_stage1, 'faster_carry': faster_carry}]
         right = Node(package='fr3_object_pick_test',executable='prism_right_pick',name='queue_right_clearance',output='screen',
-            parameters=params+[{'right_stage':'shelf_place',
+            parameters=params+[pregrasp_seeds.right_seeds(seeds, task['object_profile'], task['target']),
+                               {'right_stage':'shelf_place',
                                'external_left_parking':True,'waiting_left_object':task['object_id']}])
         status['clearance_started'] = True
         persist()

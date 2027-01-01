@@ -43,6 +43,7 @@ target_compile_definitions(prism_pick_test PRIVATE FR3_CORE_REVISION="${FR3_CORE
 target_compile_definitions(prism_right_pick PRIVATE FR3_CORE_REVISION="${FR3_CORE_REVISION}")
 install(TARGETS prism_queue_motion_executor prism_pick_test prism_timing_check prism_right_pick prism_left_park prism_left_park_evidence_check prism_table_gate_latch_check prism_object_binding_check prism_sim_deadline_check prism_jacobian_check prism_two_speed_entry_check prism_fine_path_benchmark prism_held_motion_analysis DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME} PATTERN "__pycache__" EXCLUDE)
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 install(FILES motion_compat/README.md motion_compat/reference_sha256.json
   DESTINATION share/${PROJECT_NAME}/motion_compat)

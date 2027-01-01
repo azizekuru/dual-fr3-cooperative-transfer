@@ -30,6 +30,7 @@
 #include "null_space_path.hpp"
 #include "object_timing.hpp"
 #include "posture_rank.hpp"
+#include "motion_constants.hpp"
 namespace fc = fr3_cooperative_control;
 using namespace std::chrono_literals;
 using fc::require;
@@ -272,7 +273,7 @@ class Test {
     std::vector<moveit::core::RobotStatePtr> * entry_samples=nullptr) {
     prism_test::RouteProfile profile;
     std::vector<moveit::core::RobotStatePtr> points;
-    if(!motion_.checkedFinePath(*s,s->getCurrentState(),end,points,.05,true)) {
+    if(!motion_.checkedFinePath(*s,s->getCurrentState(),end,points,prism_test::limits::kFinePathJointMargin,true)) {
       require(null_space_fallback_,"Prism collision-checked fine path rejected");
       // Same line, same per-point checks against the same scene; only the
       // spare (7th) degree of freedom is used to keep joints off their limits.
@@ -280,7 +281,7 @@ class Test {
       target.translation()=fc::point(end);target.linear()=fc::rotation(end).toRotationMatrix();
       const auto & current=s->getCurrentState();
       const auto result=prism_test::null_space::finePath(*s,current,current.getJointModelGroup(names_.group),
-        current.getLinkModel(names_.tcp),target,.05,points);
+        current.getLinkModel(names_.tcp),target,prism_test::limits::kFinePathJointMargin,points);
       if(!result.ok) {
         RCLCPP_WARN(n_->get_logger(),"NULL-SPACE FALLBACK FAILED: stopped at %.1f%% of the line: %s",100.*result.done,result.reason.c_str());
         throw std::runtime_error("Prism collision-checked fine path rejected");
@@ -297,7 +298,7 @@ class Test {
       const double margin=fc::ArmMotion::jointLimitMargin(state,joints);
       if(minimum_margin) *minimum_margin=std::min(*minimum_margin,margin);
       // Name the failed check: bounds, joint-limit margin or collision.
-      if(!state.satisfiesBounds(joints) || margin<.05)
+      if(!state.satisfiesBounds(joints) || margin<prism_test::limits::kFinePathJointMargin)
         throw std::runtime_error("Prism path state invalid after timing: joint margin "+std::to_string(margin)+
           " rad (required 0.05)"+(state.satisfiesBounds(joints) ? "" : ", outside joint bounds"));
       if(s->isStateColliding(state,names_.group))
@@ -357,6 +358,9 @@ class Test {
     const Eigen::Vector3d start=raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).translation();
     const Eigen::Vector3d direction=fc::point(end)-start;
     const Eigen::Quaterniond orientation(raw.getFirstWayPoint().getGlobalLinkTransform(names_.tcp).rotation());
+    const auto validate_all=[&](robot_trajectory::RobotTrajectory & timed) {
+      for(size_t i=0;i<timed.getWayPointCount();++i) validate(timed.getWayPoint(i));
+    };
     const auto finish=[&](robot_trajectory::RobotTrajectory & timed) {
       for(size_t i=0;i<timed.getWayPointCount();++i) validate(timed.getWayPoint(i));
       const auto & endpoint=timed.getLastWayPoint().getGlobalLinkTransform(names_.tcp);
@@ -419,7 +423,7 @@ class Test {
           double change=0;
           for(const auto & joint:joints)
             change=std::max(change,std::abs(a.getVariablePosition(joint)-b.getVariablePosition(joint)));
-          require(change<.02,"Reduced timing introduced a joint jump");
+          require(change<prism_test::limits::kMaxJointStep,"Reduced timing introduced a joint jump");
           const int samples=std::max(1,static_cast<int>(std::ceil(change/.001)));
           for(int j=1;j<=samples;++j) {
             a.interpolate(b,double(j)/samples,sample);sample.update();validate(sample);
@@ -464,8 +468,10 @@ class Test {
         kind==HeldPath::table_alignment ? "table alignment" :
         kind==HeldPath::table_carry ? "table carry" : (kind==HeldPath::shelf_exit ? "shelf exit" :
         (raw.getFirstWayPoint().hasAttachedBody(object_id_) ? "lift" : "entry")));
-      t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
-      RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
+      if(forced || !prism_test::stepDownTiming(motion_,raw,t,scale,validate_all,n_->get_logger(),"left")) {
+        t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
+        RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
+      }
     }
     if(!(reduced && (alignment || (across && adaptive_across_timing_)))) {
       const double margin_before=minimum_margin ? *minimum_margin : 0.;
@@ -474,10 +480,17 @@ class Test {
         // The fine path itself is valid; only resampled timed states failed.
         // Use the exact-path timing, which validates every interpolated state.
         if(minimum_margin) *minimum_margin=margin_before;
-        RCLCPP_WARN(n_->get_logger(),"PRISM TIMING RECHECK: %s; using exact-path checked timing",e.what());
-        t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
-        finish(t);
-        RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
+        RCLCPP_WARN(n_->get_logger(),"PRISM TIMING RECHECK: %s; trying lower TOTG scales before exact-path checked timing",e.what());
+        bool stepped=prism_test::stepDownTiming(motion_,raw,t,scale,validate_all,n_->get_logger(),"left recheck");
+        if(stepped) {
+          try {finish(t);}
+          catch(const std::runtime_error &) {stepped=false;if(minimum_margin) *minimum_margin=margin_before;}
+        }
+        if(!stepped) {
+          t=prism_test::checkedTiming(raw,names_.tcp,scale,validate);
+          finish(t);
+          RCLCPP_INFO(n_->get_logger(),"PRISM FALLBACK CHECKED: %zu points, %.3f sim s",t.getWayPointCount(),t.getDuration());
+        }
       }
     }
     if(across && execution) {
@@ -887,7 +900,7 @@ public:
     }
     motion_.setCarryLinearLimit(.10);
     g.setPlanningTime(10);g.setNumPlanningAttempts(3);
-    prism_test::configureFreeMotion(n_,g);
+    prism_test::configureFreeMotion(n_,motion_);
     require(g.startStateMonitor(15),"State monitor unavailable");
     initial_=tracker_.stable();
     require((fc::point(initial_)-expected_).norm()<.003 && std::abs(bottom(initial_)-support_)<.0005,
@@ -929,8 +942,8 @@ public:
           // Three candidates normally suffice. When none of them keeps 0.08 rad
           // from the joint limits, look at up to six before accepting a weak one:
           // a near-limit posture can force a much slower checked entry timing.
-          const size_t limit=best_margin>=.08 ? 3 : 6;
-          if(qualified.size()>=limit || best_margin>=.10) return false;
+          const size_t limit=best_margin>=prism_test::limits::kWeakCarryMargin ? prism_test::limits::kNormalCandidates : prism_test::limits::kWeakCandidates;
+          if(qualified.size()>=limit || best_margin>=prism_test::limits::kGoodCarryMargin) return false;
           st.copyJointGroupPositions(names_.group,posture);
           for(const auto & prior:qualified)
             if(std::equal(prior.begin(),prior.end(),posture.begin(),posture.end(),
@@ -1018,8 +1031,8 @@ public:
         target.linear()=fc::rotation(pre).toRotationMatrix();
         if(st.satisfiesBounds(group) && st.setFromIK(group,target,names_.tcp,.05)) {
           st.update();
-          if(st.satisfiesBounds(group) && fc::ArmMotion::jointLimitMargin(st,group)>=.07 &&
-             !base->isStateColliding(st) && rehearse(base,st) && best_margin>=.10) {
+          if(st.satisfiesBounds(group) && fc::ArmMotion::jointLimitMargin(st,group)>=prism_test::limits::kCandidateJointMargin &&
+             !base->isStateColliding(st) && rehearse(base,st) && best_margin>=prism_test::limits::kGoodCarryMargin) {
             RCLCPP_INFO(n_->get_logger(),"PREGRASP SEED ACCEPTED: carry_margin=%.5f",best_margin);
             found=true;
             break;
@@ -1038,7 +1051,7 @@ public:
       // so it follows the same branch as the straight paths. Postures below
       // min_sigma_ go last; the rest by margin, ties by the smallest
       // reconfiguration. The full rehearsal still decides every candidate.
-      const auto postures=motion_.validIks(pre,.07,"PRISM PREFLIGHT");
+      const auto postures=motion_.validIks(pre,prism_test::limits::kCandidateJointMargin,"PRISM PREFLIGHT");
       auto base=std::make_shared<planning_scene::PlanningScene>(g.getRobotModel());
       require(base->setPlanningSceneMsg(motion_.sceneSnapshot()),"Ranking scene import failed");
       std::vector<prism_test::posture_rank::Ranked> ranked;
@@ -1062,15 +1075,15 @@ public:
       found=false;
       size_t rehearsed=0;
       for(const auto & candidate:ranked) {
-        if(qualified.size()>=(best_margin>=.08 ? 3u : 6u) || best_margin>=.10) break;
+        if(qualified.size()>=(best_margin>=prism_test::limits::kWeakCarryMargin ? prism_test::limits::kNormalCandidates : prism_test::limits::kWeakCandidates) || best_margin>=prism_test::limits::kGoodCarryMargin) break;
         ++rehearsed;
         if(rehearse(base,candidate.state)) found=true;
       }
       RCLCPP_INFO(n_->get_logger(),"CANDIDATE RANK: rehearsed %zu of %zu, best carry_margin=%.5f",rehearsed,ranked.size(),best_margin);
       // Ranked candidates exhausted: the original sampling search (up to 24 seeds).
       if(!found && best_posture.empty())
-        found=motion_.closestIk(pre,.07,chosen,change,"PRISM PREFLIGHT",rehearse);
-    } else found=motion_.closestIk(pre,.07,chosen,change,"PRISM PREFLIGHT",rehearse);
+        found=motion_.closestIk(pre,prism_test::limits::kCandidateJointMargin,chosen,change,"PRISM PREFLIGHT",rehearse);
+    } else found=motion_.closestIk(pre,prism_test::limits::kCandidateJointMargin,chosen,change,"PRISM PREFLIGHT",rehearse);
     if(found) break;
     auto diagnostic=scene();auto st=diagnostic->getCurrentState();
     const auto * j=st.getJointModelGroup(names_.group);
@@ -1096,7 +1109,7 @@ public:
     if(rank_carry) {
       require(!best_posture.empty(),"Missing checked paired carry posture");
       chosen=best_posture;place_yaw_=best_yaw;
-      if(pre.position.y==pick.position.y+.12 && best_margin>=.10 && chosen.size()==7) {
+      if(pre.position.y==pick.position.y+.12 && best_margin>=prism_test::limits::kGoodCarryMargin && chosen.size()==7) {
         std::ostringstream joints;
         joints<<std::setprecision(17);
         for(double value:chosen) joints<<' '<<value;
@@ -1107,7 +1120,7 @@ public:
     g.setJointValueTarget(chosen);
     // OMPL is randomised and a plan costs ~0.03 s: execute the shortest of
     // five accepted pregrasp routes instead of the first one.
-    fc::PlanOptions shortest;shortest.attempts=7;shortest.best_of=5;
+    fc::PlanOptions shortest;shortest.best_of=prism_test::limits::kFreeRouteCandidates;shortest.attempts=shortest.best_of+2;
     EntryPreview preview;
     const bool ahead=paired_.enabled() && n_->has_parameter("preview_entry") &&
       n_->get_parameter("preview_entry").as_bool();

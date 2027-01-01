@@ -12,6 +12,7 @@ from launch_ros.actions import Node
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from prism_scene import generate, legacy_module
 from prism_identity import object_binding
+import pregrasp_seeds
 
 
 def setup(context):
@@ -56,7 +57,7 @@ def setup(context):
     if stage in ('right_pick', 'right_shelf_hold', 'right_shelf_probe', 'right_shelf_search', 'right_shelf_entry', 'right_shelf_place'):
         left_task = actions[-1]
         right_task = Node(package='fr3_object_pick_test', executable='prism_right_pick', output='screen',
-                          parameters=parameters + [{'right_stage': {'right_shelf_hold': 'shelf_hold', 'right_shelf_probe': 'shelf_probe', 'right_shelf_search': 'shelf_search', 'right_shelf_entry': 'shelf_entry', 'right_shelf_place': 'shelf_place'}.get(stage, 'pick')}])
+                          parameters=parameters + [{key: value for key, value in pregrasp_seeds.right_seeds(pregrasp_seeds.load(), '', '').items() if key == 'default_pregrasp_seeds'}, {'right_stage': {'right_shelf_hold': 'shelf_hold', 'right_shelf_probe': 'shelf_probe', 'right_shelf_search': 'shelf_search', 'right_shelf_entry': 'shelf_entry', 'right_shelf_place': 'shelf_place'}.get(stage, 'pick')}])
         def after_left(event, context):
             if context.is_shutdown:
                 return []

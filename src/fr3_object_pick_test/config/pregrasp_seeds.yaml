@@ -1,0 +1,39 @@
+# Pregrasp IK seeds (7 joint angles, rad, arm joints 1..7).
+#
+# A seed is only an IK starting point. The node solves IK again from it against
+# the current scene, checks joint margin and collisions, and rehearses the whole
+# transfer exactly as for any other candidate. When the seed does not qualify,
+# the normal ranked candidate search runs. A seed never bypasses a check.
+#
+# Environment overrides (space-separated angles) win over this file:
+#   FR3_PROFILE_SEED_<profile>_<source>        left arm
+#   FR3_PROFILE_RIGHT_SEED_<profile>_<target>  right arm
+
+# Left arm (shelf pickup), keyed by object profile and source cell.
+# Taken from "PREGRASP SEED CANDIDATE" lines; accepted with carry margin >= 0.10 rad.
+left:
+  - profile: cylinder40
+    source: s1r3c2
+    joints: [0.92315837628583597, -0.016765930305923389, -0.52598174258273189,
+             -2.8948291142448297, 1.9540095354995679, 1.6784317735587877, 1.0240683297976765]
+    carry_margin: 0.135
+    origin: bottom_three_almo2i48, queue_left_1
+  - profile: cube40
+    source: s1r4c1
+    joints: [-0.067545868768255621, 1.0207393723571012, 0.28585307729270476,
+             -1.7897485904224442, 1.5683045595198342, 1.827684624593767, 1.1250933394428206]
+    carry_margin: 0.127
+    origin: bottom_three_almo2i48, queue_left_2 (same posture in eight_overlap queue_left_4)
+
+# Right arm (table pickup, -x grasp direction), tried in this order for every
+# shelf placement before the ranked search. Formerly hard-coded in
+# prism_right_pick.cpp as "physically validated r3c1 entries"; in practice
+# they qualify for r3c1, r3c2 and r4c1 (bottom_three_25zldkqm, min_sigma 0.062).
+right_default:
+  - joints: [-0.143978, -0.706548, 1.344282, -2.416220, -1.299416, 2.326299, -0.079173]
+    origin: physically validated r3c1 entry
+  - joints: [0.453056, -0.155683, 0.905826, -2.403323, -1.629322, 1.813321, -0.028889]
+    origin: physically validated r3c1 entry
+
+# Right arm per task, keyed by object profile and shelf target (none yet).
+right: []

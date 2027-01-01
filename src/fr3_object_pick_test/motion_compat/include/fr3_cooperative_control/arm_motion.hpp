@@ -89,6 +89,15 @@ public:
   void setClampedStartState();
   void executePlan(const PlanOptions & options, const Accept & accept = nullptr,
     const Run & run = nullptr);
+  // Adaptive free-motion speed. When enabled, free routes are planned with the
+  // fast scaling; adaptFreeSpeed() measures the route's smallest clearance to
+  // the world and to the rest of the robot (other arm) and retimes the whole
+  // route with the slow scaling when it comes closer than fast_clearance.
+  // Geometry is unchanged. executePlan() applies it to every candidate.
+  void setAdaptiveFreeSpeed(bool enabled, double slow_velocity, double slow_acceleration,
+    double fast_clearance);
+  bool adaptiveFreeSpeed() const {return adaptive_free_speed_;}
+  void adaptFreeSpeed(Group::Plan & plan);
 
   // Planning-scene box (world object, attached copy, allowed collisions).
   void addBox(const Pose & box, double size);
@@ -184,6 +193,8 @@ private:
   MotionProfile profile_;
   double max_linear_speed_ = 0.0, last_peak_linear_ = 0.0;
   std::function<void()> before_plan_, before_execute_;
+  bool adaptive_free_speed_ = false;
+  double slow_velocity_ = 0.15, slow_acceleration_ = 0.10, fast_clearance_ = 0.05;
   std::unique_ptr<Group> group_;
   std::unique_ptr<moveit::planning_interface::PlanningSceneInterface> scene_;
 };
