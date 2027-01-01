@@ -46,7 +46,9 @@ def validate_gate(manifest, poses, received, right_samples, attached, world_ids,
     above = manifest.get('above_pedestal')
     ids = {r['object_id'] for r in manifest['objects']}
     required = [(held, 'left_fr3v2_hand_tcp')]
-    if held not in ids or (right is not None and (right == held or right not in ids or above is not None)):
+    # Early release (zone lock): the release gate may also name the previous
+    # right object, which must then only be clear of the table.
+    if held not in ids or (right is not None and (right == held or right not in ids or (above is not None and not independent))):
         raise ValueError('Invalid gate object identities')
     if right is not None:
         required.append((right,'right_fr3v2_hand_tcp'))

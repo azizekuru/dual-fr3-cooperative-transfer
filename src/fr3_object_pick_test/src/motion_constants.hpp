@@ -48,4 +48,31 @@ constexpr double kFreeStage1Velocity=.45;
 constexpr double kFreeStage1Acceleration=.30;
 constexpr double kFreeFastClearance=.05;  // m
 
+// --- Realistic speed (opt-in, FR3_REAL_SPEED=1) ------------------------------
+// Closer to what a real FR3 cell runs, still below the FR3 limits
+// (2.62 rad/s, about 10 rad/s^2 per joint). The MoveIt joint limits here use
+// 2.5 rad/s^2, so 0.70 gives 1.75 rad/s^2. Near obstacles the adaptive slow
+// scaling above still applies.
+constexpr double kRealFreeVelocity=.55;
+constexpr double kRealFreeAcceleration=.70;
+// Held-object paths: joint scale for transit legs, hand speed caps, and the
+// object limits of the object-limited timing. At 0.5 m/s^2 and 0.8-1.0 rad/s
+// (rad/s^2) the prism turned about 0.5 deg in the simulated friction grasp
+// and failed the tilt checks (0.2 deg at the old limits), so the
+// accelerations and the turn rate were halved. At 0.25 m/s^2 (pure linear)
+// it still turned 0.46 deg on the table carry, so the simulated grasp sets
+// the limit: about 0.2 deg + 1 deg per m/s^2. 0.15 m/s^2 and 0.30 rad/s^2
+// keep it near 0.35 deg (limit 0.5 deg). Precision legs (grasp entry, lift,
+// insertion, seating) keep their own slow scales.
+// The transit joint scale stays at the old 0.10: the object-limited timing
+// only speeds a path up while the object stays within the limits below, but a
+// path whose base timing already exceeds them keeps that base timing. With a
+// base of 0.20 the turning legs kept it, unchecked (0.57-0.78 rad/s), and the
+// prism turned 0.5-0.7 deg in the grasp.
+constexpr double kRealCarryScale=.10;
+constexpr double kRealCarryLinear=.30;   // m/s
+constexpr double kRealCarryAngular=.40;  // rad/s
+constexpr double kRealObjectAccel=.15;   // m/s^2
+constexpr double kRealObjectAngularAccel=.30;  // rad/s^2
+
 }  // namespace prism_test::limits

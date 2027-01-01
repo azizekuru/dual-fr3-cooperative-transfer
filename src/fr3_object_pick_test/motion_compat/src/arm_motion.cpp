@@ -35,7 +35,7 @@ ArmMotion::ArmMotion(rclcpp::Node::SharedPtr node, const ArmNames & names, Motio
 void ArmMotion::connect()
 {
   group_ = std::make_unique<Group>(node_, names_.group);
-  scene_ = std::make_unique<moveit::planning_interface::PlanningSceneInterface>();
+  scene_ = std::make_unique<SceneClient>(node_);
 }
 
 double ArmMotion::jointLimitMargin(

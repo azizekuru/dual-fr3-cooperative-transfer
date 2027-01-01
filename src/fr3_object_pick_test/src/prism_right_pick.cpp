@@ -5,6 +5,7 @@
 #include <mutex>
 #include <limits>
 #include <optional>
+#include <deque>
 #include <fstream>
 #include <filesystem>
 #include <control_msgs/action/gripper_command.hpp>
@@ -76,7 +77,10 @@ public:
     const bool adaptive=n_->has_parameter("adaptive_fingers") && n_->get_parameter("adaptive_fingers").as_bool();
     std::unique_lock<std::mutex> lock(mutex_);
     const auto start=Wall::now();
-    const bool early=prism_test::waitForFingers(lock,adaptive,received_,q_,close,width/2,goal.command.position);
+    // Short checks (opt-in): at most 250 ms; the opening checks below still run.
+    const bool short_checks=n_->has_parameter("short_checks") && n_->get_parameter("short_checks").as_bool();
+    const bool early=prism_test::waitForFingers(lock,adaptive,received_,q_,close,width/2,goal.command.position,
+      std::chrono::milliseconds(short_checks ? 250 : 500));
     if(adaptive) RCLCPP_INFO(n_->get_logger(),"FINGER SETTLE: early=%d wait_ms=%.1f",early,
       std::chrono::duration<double,std::milli>(Wall::now()-start).count());
     for(int i=0;i<2;++i) {
@@ -103,6 +107,40 @@ class RightPick {
   fc::ArmMotion right_,left_;
   RightHand hand_;
   prism::LeftParkEvidence left_park_evidence_;
+  // Zone-lock mode: right-arm joint history (simulation stamp, positions) so
+  // the grip drift check compares the object pose with the TCP at the same
+  // instant. With both arms moving the pose and joint topics arrive with
+  // different delays; at 0.2 m/s 25 ms already look like 5 mm of slip.
+  std::mutex right_history_mutex_;
+  std::deque<std::pair<int64_t,std::array<double,7>>> right_history_;
+  Wall::time_point last_aligned_=Wall::now();
+  size_t unaligned_samples_=0;
+  std::optional<Pose> tcpAt(int64_t stamp) {
+    std::array<double,7> q{};
+    {
+      std::lock_guard<std::mutex> lock(right_history_mutex_);
+      if(right_history_.size()<2 || stamp<right_history_.front().first || stamp>right_history_.back().first+20000000) return std::nullopt;
+      auto after=std::find_if(right_history_.begin(),right_history_.end(),[stamp](const auto & s){return s.first>=stamp;});
+      if(after==right_history_.end()) q=right_history_.back().second;
+      else if(after==right_history_.begin() || after->first==stamp) q=after->second;
+      else {
+        const auto before=std::prev(after);
+        const double span=double(after->first-before->first);
+        if(span>20000000.) return std::nullopt;
+        const double k=span>0 ? double(stamp-before->first)/span : 0.;
+        for(size_t i=0;i<7;++i) q[i]=before->second[i]+k*(after->second[i]-before->second[i]);
+      }
+    }
+    const auto state=right_.group().getCurrentState(1);
+    if(!state) return std::nullopt;
+    std::vector<double> joints(q.begin(),q.end());
+    state->setJointGroupPositions(names_.group,joints);state->update();
+    const auto & tf=state->getGlobalLinkTransform(names_.tcp);
+    Pose tcp;const Eigen::Quaterniond r(tf.rotation());
+    tcp.position.x=tf.translation().x();tcp.position.y=tf.translation().y();tcp.position.z=tf.translation().z();
+    tcp.orientation.w=r.w();tcp.orientation.x=r.x();tcp.orientation.y=r.y();tcp.orientation.z=r.z();
+    return tcp;
+  }
   std::mutex left_park_mutex_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr left_park_sub_;
   bool external_left_parking_=false;
@@ -136,6 +174,13 @@ class RightPick {
   bool direct_right_approach_=false;
   bool geometry_rehearsal_=false;
   bool null_space_fallback_=false;
+  // Plain routes first (opt-in, FR3_PLAIN_ROUTES_FIRST=1): while the direct
+  // route turn fractions are qualified, a leg that needs the null-space
+  // fallback rejects that fraction in a first pass. Such a path can be very
+  // long (7855 points, 54 s). Only if no fraction works without it, a second
+  // pass allows the fallback as before.
+  bool plain_routes_first_=false;
+  bool null_space_allowed_=true;
   bool reduce_route_timing_=false;
   bool object_timing_=false;
   prism_test::object_timing::Limits object_limits_;
@@ -230,9 +275,20 @@ class RightPick {
       "Prism moved or lost support before right grasp");
   }
   void held() {
-    safe();const auto p=box_.fresh(),tcp=right_.group().getCurrentPose().pose;
-    drift_=std::max(drift_,(fc::rotation(tcp).inverse()*(fc::point(p)-fc::point(tcp))-relative_).norm());
-    angle_=std::max(angle_,relative_q_.angularDistance(fc::rotation(tcp).inverse()*fc::rotation(p)));
+    safe();
+    const auto [p,stamp]=box_.freshStamped();
+    std::optional<Pose> aligned=solo_.enabled() ? tcpAt(stamp) : std::nullopt;
+    // Zone lock: a pose sample without joint samples around its stamp (joint
+    // topic lagging under load) is skipped instead of compared with an older
+    // TCP, for at most 1 s; after that the check falls back to the latest TCP.
+    const auto now=Wall::now();
+    if(aligned) last_aligned_=now;
+    const bool skip=solo_.enabled() && !aligned && now-last_aligned_<1s;
+    if(!skip) {
+      const Pose tcp=aligned ? *aligned : right_.group().getCurrentPose().pose;
+      drift_=std::max(drift_,(fc::rotation(tcp).inverse()*(fc::point(p)-fc::point(tcp))-relative_).norm());
+      angle_=std::max(angle_,relative_q_.angularDistance(fc::rotation(tcp).inverse()*fc::rotation(p)));
+    } else ++unaligned_samples_;
     const bool fingers=contacts_.fingersFresh(1s);
     require(drift_<.005 && angle_<.0873 && fingers,"Right prism slipped, rotated or lost finger contact: drift="+
       std::to_string(drift_*1000)+" mm angle="+std::to_string(angle_*57.2958)+" deg fingers_fresh="+(fingers?"1":"0"));
@@ -354,7 +410,7 @@ class RightPick {
       // Same line, same per-point checks against the same scene; only the
       // spare (7th) degree of freedom keeps joints off their limits. Used by
       // every straight path of both the right arm and the left park lift.
-      require(null_space_fallback_,"Right prism fine path rejected");
+      require(null_space_fallback_ && null_space_allowed_,"Right prism fine path rejected");
       Eigen::Isometry3d goal=Eigen::Isometry3d::Identity();
       goal.translation()=fc::point(target);goal.linear()=fc::rotation(target).toRotationMatrix();
       const auto & current=s->getCurrentState();
@@ -584,6 +640,10 @@ class RightPick {
   // objects as they are now) and the left arm must be at the shared retreat
   // joints; otherwise the park is planned normally.
   std::string retreat_joints_file_,left_done_file_;
+  // Zone lock: written by the coordinator after the park actor verified the
+  // parked left arm. The left arm moves on to its next task without waiting
+  // for the right actor, so the right actor may no longer see it parked.
+  std::string left_park_done_file_;
   void awaitFile(const std::string & file,double budget_s,const char * what) {
     prism_test::SimDeadline deadline(n_->get_clock(),budget_s);
     while(!std::filesystem::exists(file)) {
@@ -691,12 +751,18 @@ class RightPick {
   }
   void verifyLeftParked(std::chrono::seconds limit=5s) {
     const auto deadline=Wall::now()+limit;
-    bool ready=false;
+    bool ready=false,by_park_actor=false;
     while(rclcpp::ok() && Wall::now()<deadline) {
       {std::lock_guard<std::mutex> lock(left_park_mutex_);
         ready=left_park_evidence_.ready(std::chrono::duration<double>(Wall::now().time_since_epoch()).count());}
       if(ready) break;
+      if(!left_park_done_file_.empty() && std::filesystem::exists(left_park_done_file_)) {by_park_actor=true;break;}
       resting();std::this_thread::sleep_for(50ms);
+    }
+    if(by_park_actor) {
+      resting();
+      RCLCPP_INFO(n_->get_logger(),"ZONE LOCK PARK VERIFIED: the park actor verified the parked left arm; the left arm may already be on its next task");
+      return;
     }
     require(ready,"External left parking not physically verified: fresh stationary ready-state required");
     left_.checkStartState("EXTERNALLY PARKED LEFT");resting();
@@ -1168,6 +1234,7 @@ public:
     plan_during_left_park_=n->has_parameter("plan_during_left_park") && n->get_parameter("plan_during_left_park").as_bool();
     if(n->has_parameter("retreat_joints_file")) retreat_joints_file_=n->get_parameter("retreat_joints_file").as_string();
     if(n->has_parameter("left_done_file")) left_done_file_=n->get_parameter("left_done_file").as_string();
+    if(n->has_parameter("left_park_done_file")) left_park_done_file_=n->get_parameter("left_park_done_file").as_string();
     require(retreat_joints_file_.empty()==left_done_file_.empty(),"Early park needs both the retreat and the done file");
     if(n->has_parameter("left_park_target")) {
       left_park_target_=n->get_parameter("left_park_target").as_double_array();
@@ -1192,6 +1259,20 @@ public:
           q[i]=message->position[index];velocity[i]=message->velocity[index];
         }
         const int64_t stamp=int64_t(message->header.stamp.sec)*1000000000+message->header.stamp.nanosec;
+        if(solo_.enabled()) {
+          std::array<double,7> right{};bool complete=true;
+          for(size_t i=0;i<7 && complete;++i) {
+            auto it=std::find(message->name.begin(),message->name.end(),"right_fr3v2_joint"+std::to_string(i+1));
+            const size_t index=std::distance(message->name.begin(),it);
+            complete=it!=message->name.end() && index<message->position.size();
+            if(complete) right[i]=message->position[index];
+          }
+          if(complete) {
+            std::lock_guard<std::mutex> history(right_history_mutex_);
+            if(right_history_.empty() || stamp>right_history_.back().first) right_history_.push_back({stamp,right});
+            while(right_history_.size()>2 && right_history_.back().first-right_history_.front().first>500000000) right_history_.pop_front();
+          }
+        }
         std::lock_guard<std::mutex> lock(left_park_mutex_);
         left_park_evidence_.observe(q,velocity,stamp,std::chrono::duration<double>(Wall::now().time_since_epoch()).count());
       });
@@ -1213,6 +1294,7 @@ public:
     geometry_rehearsal_=prism_test::geometryRehearsal(n_);
     if(!n_->has_parameter("null_space_fallback")) n_->declare_parameter("null_space_fallback",false);
     null_space_fallback_=n_->get_parameter("null_space_fallback").as_bool();
+    plain_routes_first_=n_->has_parameter("plain_routes_first") && n_->get_parameter("plain_routes_first").as_bool();
     if(!n_->has_parameter("reduce_route_timing")) n_->declare_parameter("reduce_route_timing",false);
     reduce_route_timing_=n_->get_parameter("reduce_route_timing").as_bool();
     if(!n_->has_parameter("object_limited_timing")) n_->declare_parameter("object_limited_timing",false);
@@ -1223,6 +1305,10 @@ public:
     object_limits_.alpha=n_->get_parameter("object_angular_accel_limit").as_double();
     require(object_limits_.a>0 && object_limits_.a<=.30 && object_limits_.alpha>0 && object_limits_.alpha<=1.,
       "Invalid object acceleration limits");
+    if(prism_test::realSpeed(n_)) {
+      namespace L=prism_test::limits;
+      object_limits_={L::kRealCarryLinear,L::kRealCarryAngular,L::kRealObjectAccel,L::kRealObjectAngularAccel};
+    }
     require(!object_timing_ || reduce_route_timing_,"object_limited_timing needs reduce_route_timing");
     if(object_timing_) RCLCPP_INFO(n_->get_logger(),"OBJECT LIMITED TIMING ENABLED: shelf transit legs; object v<=%.2f m/s w<=%.2f rad/s "
       "a<=%.2f m/s2 alpha<=%.2f rad/s2",object_limits_.v,object_limits_.w,object_limits_.a,object_limits_.alpha);
@@ -1391,6 +1477,11 @@ public:
         // object has passed the entire shortcut, insertion and placement probe.
         // Try one sweep, then split the wrist turn around a known clearance
         // point. Never send a screening path to the controller.
+        struct AllowNullSpace {bool & flag;~AllowNullSpace(){flag=true;}} restore{null_space_allowed_};
+        const int passes=plain_routes_first_ && null_space_fallback_ ? 2 : 1;
+        for(int pass=0;pass<passes && !direct;++pass) {
+        null_space_allowed_=passes==1 || pass==1;
+        if(pass==1) RCLCPP_INFO(n_->get_logger(),"%s SECOND PASS: no plain route; null-space fallback allowed",directLabel());
         for(double fraction:{-1.,.5,.75,1.,.25,0.}) {
           // The left arm submits separate exit and carry goals. Keep both
           // rendezvous and remove only the unpaired stationary wrist turn.
@@ -1412,6 +1503,8 @@ public:
             RCLCPP_INFO(n_->get_logger(),"%s REJECTED: turn_fraction=%.2f (%s)",directLabel(),fraction,e.what());
           }
         }
+        }
+        null_space_allowed_=true;
         if(!direct) RCLCPP_WARN(n_->get_logger(),"%s FALLBACK: use standard route",directLabel());
         held();
       }
@@ -1425,6 +1518,7 @@ public:
       auto target=shelf_target_;target.y()=shelf_front_+.03;
       const auto final=box_.stable();const double error=(fc::point(final)-target).norm();
       require(error<.003,"Prism entry endpoint physical error");
+      if(unaligned_samples_) RCLCPP_INFO(n_->get_logger(),"ALIGNED DRIFT: %zu pose samples skipped (joint topic behind)",unaligned_samples_);
       RCLCPP_INFO(n_->get_logger(),"PRISM SHELF ENTRY HOLD PASSED: r%dc%d center_error=%.3f mm max_drift=%.3f mm max_angle=%.3f deg hold=%.1f sim s final=(%.5f,%.5f,%.5f); gripper closed; placement NOT performed; inventory unchanged",target_row_,target_col_,error*1000,drift_*1000,angle_*180/M_PI,windows_.hold,final.position.x,final.position.y,final.position.z);
       if(stage_=="shelf_place") {
         placeShelf();

@@ -29,6 +29,13 @@ bool BoxTracker::received() const
   return sequence_ > 0;
 }
 
+std::pair<Pose, int64_t> BoxTracker::freshStamped()
+{
+  fresh();
+  std::lock_guard<std::mutex> lock(mutex_);
+  return {box_, stamp_};
+}
+
 Pose BoxTracker::fresh()
 {
   {

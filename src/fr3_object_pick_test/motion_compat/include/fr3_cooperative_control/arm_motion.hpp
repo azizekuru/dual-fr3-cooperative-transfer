@@ -18,6 +18,7 @@
 
 #include "fr3_cooperative_control/common.hpp"
 #include "fr3_cooperative_control/object_binding.hpp"
+#include "fr3_cooperative_control/scene_client.hpp"
 
 namespace fr3_cooperative_control
 {
@@ -66,7 +67,7 @@ public:
   // Create the MoveGroupInterface/PlanningSceneInterface (after the controllers are active).
   void connect();
   Group & group() {return *group_;}
-  moveit::planning_interface::PlanningSceneInterface & scene() {return *scene_;}
+  SceneClient & scene() {return *scene_;}
   const ArmNames & names() const {return names_;}
   const std::string & tcp() const {return names_.tcp;}
 
@@ -210,7 +211,7 @@ private:
   std::vector<std::pair<std::string, double>> assumed_;
   double slow_velocity_ = 0.15, slow_acceleration_ = 0.10, fast_clearance_ = 0.05;
   std::unique_ptr<Group> group_;
-  std::unique_ptr<moveit::planning_interface::PlanningSceneInterface> scene_;
+  std::unique_ptr<SceneClient> scene_;
 };
 
 }  // namespace fr3_cooperative_control

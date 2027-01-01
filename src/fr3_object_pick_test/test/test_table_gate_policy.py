@@ -116,6 +116,25 @@ class GateTests(unittest.TestCase):
         strict=copy.deepcopy(carried);del strict[0]['independent']
         with self.assertRaises(ValueError):validate_gate(*strict)
 
+    def test_early_release_gate_accepts_clear_right_object_only_with_zone_lock(self):
+        args=self.fixture()
+        above=[0,0,.7175]
+        args[0].update(above_pedestal=above,right_held='b',independent=True)
+        args[1]['a']=(above,[0,0,0,1])
+        args[1]['b']=([.10,.50,.76],[0,0,.38,.92])
+        args[3]=[(.4,[0]*7,[.2]*7),(.7,[.1]*7,[.2]*7),(1.,[.2]*7,[.2]*7)]
+        carried=copy.deepcopy(args)
+        carried[4].insert(0,('b','right_fr3v2_hand_tcp'));carried[5]=set()
+        validate_gate(*carried)
+        placed=copy.deepcopy(args)
+        placed[1]['b']=([.1425,.88,.5025],[0,0,0,1])
+        validate_gate(*placed)
+        on_pedestal=copy.deepcopy(args)
+        on_pedestal[1]['b']=([0,0,.70],[0,0,0,1])
+        with self.assertRaises(ValueError):validate_gate(*on_pedestal)
+        strict=copy.deepcopy(carried);del strict[0]['independent']
+        with self.assertRaises(ValueError):validate_gate(*strict)
+
     def test_final_gate_above_pedestal_requires_released_right_object(self):
         args=self.fixture()
         args[0]['above_pedestal']=[0,0,.7175]

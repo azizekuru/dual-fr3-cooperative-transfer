@@ -32,11 +32,17 @@ struct RouteProfile {
   }
 };
 
+// Realistic speed profile (opt-in): see motion_constants.hpp.
+inline bool realSpeed(const rclcpp::Node::SharedPtr & node) {
+  if(!node->has_parameter("real_speed")) node->declare_parameter("real_speed",false);
+  return node->get_parameter("real_speed").as_bool();
+}
+
 struct CarryLimits {
   bool faster=false;
-  bool stage2=false, stage3=false, scale10=false;
-  double transitScale() const {return stage3 ? .12 : scale10 ? .10 : stage2 ? .08 : .06;}
-  bool customTransit() const {return stage2 || scale10 || stage3;}
+  bool stage2=false, stage3=false, scale10=false, real=false;
+  double transitScale() const {return real ? limits::kRealCarryScale : stage3 ? .12 : scale10 ? .10 : stage2 ? .08 : .06;}
+  bool customTransit() const {return real || stage2 || scale10 || stage3;}
 
   void configure(const rclcpp::Node::SharedPtr & node) {
     if(!node->has_parameter("faster_carry"))
@@ -47,7 +53,10 @@ struct CarryLimits {
     stage3=node->get_parameter("carry_stage3").as_bool();
     stage2=node->has_parameter("carry_stage2") && node->get_parameter("carry_stage2").as_bool();
     scale10=node->has_parameter("carry_scale_10") && node->get_parameter("carry_scale_10").as_bool();
-    if(scale10) RCLCPP_INFO(node->get_logger(),"CARRY SCALE 10: scale=0.100 linear=0.25 angular=0.65");
+    real=realSpeed(node);
+    if(real) RCLCPP_INFO(node->get_logger(),"REAL SPEED CARRY: scale=%.3f linear=%.2f angular=%.2f",
+      limits::kRealCarryScale,limits::kRealCarryLinear,limits::kRealCarryAngular);
+    else if(scale10) RCLCPP_INFO(node->get_logger(),"CARRY SCALE 10: scale=0.100 linear=0.25 angular=0.65");
     if(stage2) RCLCPP_INFO(node->get_logger(),"CARRY STAGE 2: scale=0.080 linear=0.25 angular=0.65");
     if(stage3) RCLCPP_INFO(node->get_logger(),"CARRY STAGE 3: scale=0.120 linear=0.30 angular=0.80");
   }
@@ -55,8 +64,8 @@ struct CarryLimits {
   template<class Motion, class Trajectory>
   void apply(Motion & motion,Trajectory & trajectory,bool transit,const char * label) const {
     // Set both bounds on every path, including the fine approach after transit.
-    const double linear=stage3 ? .30 : (stage2 || scale10) ? .25 : faster ? .15 : .10;
-    const double angular=stage3 ? .80 : (stage2 || scale10) ? .65 : faster ? .40 : .30;
+    const double linear=real ? limits::kRealCarryLinear : stage3 ? .30 : (stage2 || scale10) ? .25 : faster ? .15 : .10;
+    const double angular=real ? limits::kRealCarryAngular : stage3 ? .80 : (stage2 || scale10) ? .65 : faster ? .40 : .30;
     motion.setCarryLinearLimit(transit ? linear : .10);
     motion.limitTcpAngularSpeed(trajectory,transit ? angular : .30,label);
   }
@@ -143,6 +152,7 @@ inline void configureFreeMotion(const rclcpp::Node::SharedPtr & node,
   // whichever open-space scaling is selected.
   double velocity=stage1 ? L::kFreeStage1Velocity : ((fast || adaptive) ? L::kFreeFastVelocity : L::kFreeSlowVelocity);
   double acceleration=stage1 ? L::kFreeStage1Acceleration : ((fast || adaptive) ? L::kFreeFastAcceleration : L::kFreeSlowAcceleration);
+  if(realSpeed(node)) {velocity=L::kRealFreeVelocity;acceleration=L::kRealFreeAcceleration;}
   const bool adapting=adaptive;
   motion.setAdaptiveFreeSpeed(adapting,L::kFreeSlowVelocity,L::kFreeSlowAcceleration,L::kFreeFastClearance);
   const bool partial=adapting && node->has_parameter("partial_free_speed") && node->get_parameter("partial_free_speed").as_bool();

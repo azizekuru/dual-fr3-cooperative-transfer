@@ -20,6 +20,8 @@ public:
 
   // Latest pose if younger than 2 s; otherwise waits up to 3 s for a new one (never stale).
   Pose fresh();
+  // fresh() together with the Gazebo stamp (ns, simulation time) of that pose.
+  std::pair<Pose, int64_t> freshStamped();
   // Waits until 3 consecutive new samples move < 0.5 mm and < 0.01 rad.
   Pose stable();
   bool received() const;

@@ -208,13 +208,36 @@ def setup(context):
     zone_lock = (overlap and coordinated_parking and os.environ.get('FR3_PARK_OVERLAP') == '1'
                  and os.environ.get('FR3_ZONE_LOCK') == '1')
     status['zone_lock'] = zone_lock
+    # Realistic speed (opt-in): faster free and carry motions within real FR3
+    # limits, and a 5 cm arm-to-arm stop distance in zone-lock mode.
+    real_speed = os.environ.get('FR3_REAL_SPEED') == '1'
+    # Early release (opt-in, with zone lock and the two-phase table permit):
+    # the left arm releases on the pedestal as soon as the previous right
+    # object has left the table, instead of after the right arm has finished
+    # its shelf placement. The next right actor then starts only after the
+    # previous right actor has exited, so one right actor drives the arm.
+    early_release = zone_lock and early and os.environ.get('FR3_EARLY_RELEASE') == '1'
+    status['early_release'] = early_release
+    if early_release:
+        print('EARLY RELEASE: the left arm releases once the previous right object is clear of the table', flush=True)
+    right_done, right_pending = set(), set()
+    # Short checks (opt-in): halved hold/support windows (fast verification
+    # only) and at most 250 ms of finger settling.
+    short_checks = os.environ.get('FR3_SHORT_CHECKS') == '1'
+    status['short_checks'] = short_checks
+    if short_checks:
+        print('SHORT CHECKS: hold 0.3 s, support 0.15 s, finger settle <= 250 ms', flush=True)
+    status['real_speed'] = real_speed
+    if real_speed:
+        print('REAL SPEED: free 0.55/0.70, carry 0.30 m/s, 0.15 m/s2 and 0.4 rad/s, arm stop distance 5 cm', flush=True)
     solo = {'queue_solo_action': paired_action} if zone_lock else {}
     if zone_lock:
         print('ZONE LOCK: arms move independently; the shared table is guarded by the gates', flush=True)
     if overlap:
         actions.append(Node(package='fr3_object_pick_test', executable='prism_queue_motion_executor',
                             name='paired_motion', output='screen', parameters=[moveit.to_dict(),
-                            {'use_sim_time': True, 'queue_motion_action': paired_action, 'independent': zone_lock}]))
+                            {'use_sim_time': True, 'queue_motion_action': paired_action, 'independent': zone_lock,
+                             'stop_distance': .05 if real_speed else .01}]))
     left_nodes,right_nodes,park_nodes = [],[],[]
     # Park overlap (opt-in): start the next right and left actors together with
     # the left park. They plan assuming the left arm at ready and wait for the
@@ -304,7 +327,11 @@ def setup(context):
                             'faster_empty_retreat': os.environ.get('FR3_PROFILE_EMPTY_RETREAT') == '1',
                             'speed_stage1': speed_stage1, 'faster_carry': faster_carry,
                             'carry_stage2': carry_stage2, 'carry_stage3': carry_stage3,
-                            'carry_scale_10': carry_scale_10}]
+                            'carry_scale_10': carry_scale_10,
+                            'real_speed': real_speed,
+                            'short_checks': short_checks,
+                            'plain_routes_first': os.environ.get('FR3_PLAIN_ROUTES_FIRST') == '1',
+                            'left_preplan': os.environ.get('FR3_LEFT_PREPLAN') == '1'}]
         if pipeline and paired_left:
             # Use the same height-dependent targets as the left motion node.
             carry = next(p for p in params if isinstance(p,dict) and 'carry_target' in p)
@@ -312,7 +339,10 @@ def setup(context):
             px, py, pz = carry['place_center']
             pedestal_wait[index] = [px, py, pz+.02]
             start_y = center[1] + .12
-            stop_y = geometry['carry_table_center'][1] - geometry['carry_table_size'][1]/2 - .14
+            # Realistic speed (opt-in) keeps 8 cm more distance from the right
+            # arm, which passes this point while the left arm waits in
+            # zone-lock mode (it came within 2 cm at 0.14 m).
+            stop_y = geometry['carry_table_center'][1] - geometry['carry_table_size'][1]/2 - (.22 if real_speed else .14)
             if not start_y < stop_y < ty:
                 raise ValueError('Invalid pipeline staging geometry')
             staging[index] = [center[0] + (tx-center[0])*(stop_y-start_y)/(ty-start_y), stop_y, tz]
@@ -355,7 +385,8 @@ def setup(context):
                                 'direct_right_approach':enabled('FR3_DIRECT_RIGHT_APPROACH'),
                                 'reduce_route_timing':enabled('FR3_REDUCE_ROUTE_TIMING'),
                                 'object_limited_timing':enabled('FR3_OBJECT_TIMING'),
-                                'plan_during_left_park':park_overlap, **transit_pose(index+1), **solo}]))
+                                'plan_during_left_park':park_overlap, **transit_pose(index+1), **solo,
+                                **({'left_park_done_file':str(folder/f'left_park_done_{index}')} if zone_lock else {})}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
             parameters=params+[{'right_stage':'pick', **transit_pose(index+1), **early_park_files(index), **solo}]))
     def fail(reason):
@@ -409,7 +440,7 @@ def setup(context):
         status['tasks'].append({key:task[key] for key in ('id','object_id','object_profile','source','target')})
         status.update(task_count=len(tasks), request_id=request['id'], request_error=None)
         return actor_handlers(index)+begin(index)
-    def start_gate(index, clearance_object=None, approach=False, prewarm=False):
+    def start_gate(index, clearance_object=None, approach=False, prewarm=False, release_early=False):
         suffix = 'approach' if approach else ('check' if clearance_object else 'permit')
         manifest = folder/f'table_gate_{index}_{suffix}.json'
         if prewarm:
@@ -427,6 +458,10 @@ def setup(context):
             extra = {'right_held':previous['object_id'], 'right_entry':[*destination[:2],destination[2]+.04]}
         elif early:
             extra = {'above_pedestal':pedestal_wait[index]}
+            if release_early:
+                # The previous right object may still be carried; the gate
+                # waits until it is clear of the table.
+                extra['right_held'] = tasks[index-1]['object_id']
         write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index]+('/approach' if approach else ''),
             'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
             'adaptive_gate':adaptive_gate and not clearance_object and index > 0,
@@ -445,6 +480,9 @@ def setup(context):
         status['stage_events'].append({'stage':'table_approach','task':index,'exit_code':event.returncode})
         if event.returncode != 0:return fail(f'Table approach denied for task {index+1}')
         persist()
+        if early_release:
+            return [LogInfo(msg=f'TABLE APPROACH VERIFIED: task {index+1}; early release gate waits for a clear table')]+\
+                start_gate(index,release_early=True)
         actions = [LogInfo(msg=f'TABLE APPROACH VERIFIED: task {index+1}; release still blocked')]
         if prewarm_gate and index not in gate_passed and not (folder/f'table_gate_{index}_permit.json').exists():
             actions += start_gate(index,prewarm=True)
@@ -480,7 +518,7 @@ def setup(context):
         status['stage_events'].append({'stage':'left_table_gate','task':index,'exit_code':event.returncode})
         if event.returncode != 0:return fail(f'Left table gate failed for task {index+1}')
         gate_passed.add(index)
-        if overlap and index > 0:
+        if overlap and index > 0 and not early_release:
             previous = tasks[index-1]
             inventory.succeed(previous['id'],session,source_empty=True,target_object_id=previous['object_id'])
             inventory.start(tasks[index]['id'],session)
@@ -539,8 +577,15 @@ def setup(context):
         if overlap and index+1 < len(tasks):
             status['prefetched_task'] = tasks[index+1]['id']
             persist()
-            return [LogInfo(msg=f'PAIRED PICKUP: left task {index+2}, right task {index+1}'),
-                    right_nodes[index],left_nodes[index+1]] + (start_gate(index+1,approach=True) if early else [])
+            right = [right_nodes[index]]
+            if early_release and index > 0 and index-1 not in right_done:
+                right_pending.add(index);right = []
+            return [LogInfo(msg=f'PAIRED PICKUP: left task {index+2}, right task {index+1}'+
+                            (' (right waits for the previous right actor)' if not right else ''))] + \
+                    right + [left_nodes[index+1]] + (start_gate(index+1,approach=True) if early else [])
+        if early_release and index > 0 and index-1 not in right_done:
+            right_pending.add(index)
+            return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; right actor waits for the previous right actor')]
         return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; starting right actor'),right_nodes[index]]
     def after_park(index,event,context):
         if context.is_shutdown:
@@ -548,6 +593,11 @@ def setup(context):
         record_stage('park_left',index,event);persist()
         if event.returncode != 0:
             return fail(f'Coordinator left parking failed for task {index+1}')
+        if zone_lock:
+            # The park actor verified the parked left arm before it exited.
+            # The left arm may leave that pose for its next task before the
+            # right actor looks, so the right actor accepts this file.
+            (folder/f'left_park_done_{index}').write_text('passed\n')
         if park_overlap:
             return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; next actors already planning')]
         return start_after_park(index)
@@ -563,6 +613,18 @@ def setup(context):
         record = expected[task['object_id']];target = task['target']
         center,surface = cell_center(cfg,2,int(target[3]),int(target[5]),record['spec']['dimensions_m'][2])
         record.update(cell=target,center=center,surface=surface,shelf_link='shelf_2_link',yaw=0.0)
+        if early_release and index+1 < len(tasks):
+            # The release gate of the next task already ran; book this task here.
+            right_done.add(index)
+            inventory.succeed(task['id'],session,source_empty=True,target_object_id=task['object_id'])
+            inventory.start(tasks[index+1]['id'],session)
+            status.update(completed=index+1,current_task=tasks[index+1]['id'],prefetched_task=None)
+            persist()
+            actions = [LogInfo(msg=f'QUEUE RIGHT COMPLETE: task {index+1}')]
+            if index+1 in right_pending:
+                right_pending.discard(index+1)
+                actions += [LogInfo(msg=f'RIGHT ACTOR START: task {index+2} after the previous right actor'),right_nodes[index+1]]
+            return actions
         if overlap and index+1 < len(tasks):
             return start_gate(index+1)
         verify = verify_node(index+1)

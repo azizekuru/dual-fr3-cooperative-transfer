@@ -124,6 +124,8 @@ public:
   explicit QueueMotionExecutor(const rclcpp::Node::SharedPtr & node)
   : node_(node),motion_(node,fc::ArmNames("left"),fc::MotionProfile{}) {
     independent_=node_->has_parameter("independent") && node_->get_parameter("independent").as_bool();
+    if(node_->has_parameter("stop_distance")) stop_distance_=node_->get_parameter("stop_distance").as_double();
+    require(stop_distance_>=.01 && stop_distance_<=.20,"Invalid arm stop distance");
     const auto name=node_->get_parameter("queue_motion_action").as_string();
     server_=rclcpp_action::create_server<Action>(node_,name,
       [this](const auto &,const auto & goal) {
@@ -295,7 +297,11 @@ private:
   // once (MoveIt here executes one trajectory at a time). The shared table is
   // guarded by the coordinator gates; this executor adds an arm-versus-arm
   // check of every path before it starts and a live distance watch.
-  static constexpr double kStopDistance=.01;  // m, live arm-to-arm stop distance
+  // Live arm-to-arm stop distance (m). 0.01 by default; 0.05 with the
+  // realistic speed profile, which covers the command latency and braking
+  // distance of a real arm at the faster speeds.
+  static constexpr double kMinStopDistance=.01;
+  double stop_distance_=kMinStopDistance;
   bool independent_=false;
   std::array<std::deque<std::shared_ptr<Handle>>,2> arm_queue_;
   std::condition_variable arm_changed_;
@@ -313,7 +319,7 @@ private:
       require(follow_[arm]->wait_for_action_server(30s),std::string("Trajectory controller unavailable: ")+armName(arm));
     }
     RCLCPP_INFO(node_->get_logger(),"ZONE LOCK EXECUTOR: arms move independently; arm-versus-arm path check and %.0f mm live stop distance",
-      kStopDistance*1000);
+      stop_distance_*1000);
     std::thread left([this]{worker(0);}),right([this]{worker(1);});
     left.join();right.join();
   }
@@ -390,6 +396,28 @@ private:
     arms.scene->checkSelfCollision(request,result,state,arms.acm);
     return result.collision;
   }
+  // Smallest arm-to-arm distance along the path (every waypoint and
+  // interpolated states <= 0.01 rad apart) against the other arm where it is
+  // now. Returns early once the distance is below `floor`.
+  double pathDistance(const ArmScene & arms,const Trajectory & trajectory,double floor) {
+    auto state=arms.scene->getCurrentState();
+    const auto & points=trajectory.points;
+    double closest=std::numeric_limits<double>::infinity();
+    for(size_t i=0;i<points.size();++i) {
+      const auto & b=points[i].positions;
+      const auto & a=i ? points[i-1].positions : b;
+      double delta=0;for(size_t j=0;j<b.size();++j) delta=std::max(delta,std::abs(b[j]-a[j]));
+      const int steps=std::max(1,static_cast<int>(std::ceil(delta/.01)));
+      for(int k=1;k<=steps;++k) {
+        std::vector<double> q(b.size());
+        for(size_t j=0;j<b.size();++j) q[j]=a[j]+(b[j]-a[j])*double(k)/steps;
+        state.setVariablePositions(trajectory.joint_names,q);state.update();
+        closest=std::min(closest,armDistance(arms,state));
+        if(closest<floor) return closest;
+      }
+    }
+    return closest;
+  }
   // Every waypoint and interpolated states (<= 0.01 rad apart) against the
   // other arm where it is now.
   bool pathClear(const ArmScene & arms,const Trajectory & trajectory) {
@@ -436,6 +464,33 @@ private:
     // Admission: if the path meets the other arm where it is now, wait for
     // that arm to finish its current motion and check again.
     auto arms=armScene();
+    // With a stop distance above the minimum, a path must also keep that
+    // distance from the other arm; otherwise the arm waits before it starts
+    // instead of being stopped halfway. Next to a standing other arm, a
+    // collision-free path closer than that is still allowed; that motion then
+    // keeps the minimum live stop distance (the path was checked against it).
+    double live_stop=stop_distance_;
+    if(stop_distance_>kMinStopDistance) {
+      double path_min=pathDistance(arms,trajectory,stop_distance_);
+      if(path_min<stop_distance_ && otherBusy(arm)) {
+        RCLCPP_WARN(node_->get_logger(),"SOLO WAIT: arm=%s path passes %.3f m from the moving %s arm (stop distance %.3f m); waiting for it",
+          armName(arm),path_min,armName(1-arm),stop_distance_);
+        prism_test::SimDeadline wait(node_->get_clock(),120.);
+        while(otherBusy(arm)) {
+          require(rclcpp::ok() && !goal->is_canceling(),"Solo wait interrupted");
+          wait.check("Other arm did not finish");
+          std::this_thread::sleep_for(50ms);
+        }
+        arms=armScene();
+        path_min=pathDistance(arms,trajectory,stop_distance_);
+      }
+      if(path_min<stop_distance_) {
+        require(path_min>kMinStopDistance,"Solo path comes closer than "+std::to_string(kMinStopDistance)+" m to the other arm");
+        live_stop=kMinStopDistance;
+        RCLCPP_WARN(node_->get_logger(),"SOLO CLOSE PASS: arm=%s passes %.3f m from the standing %s arm; live stop %.3f m for this motion",
+          armName(arm),path_min,armName(1-arm),live_stop);
+      }
+    }
     if(!pathClear(arms,trajectory)) {
       require(otherBusy(arm),"Solo path collides with the stationary other arm");
       RCLCPP_WARN(node_->get_logger(),"SOLO WAIT: arm=%s path meets the moving %s arm; waiting for it",armName(arm),armName(1-arm));
@@ -473,9 +528,9 @@ private:
         state.update();
         const double distance=armDistance(arms,state);
         closest=std::min(closest,distance);
-        if(distance<kStopDistance) {
+        if(distance<live_stop) {
           emergencyStop();
-          throw std::runtime_error("Arms closer than "+std::to_string(kStopDistance)+" m ("+std::to_string(distance)+" m); both stopped");
+          throw std::runtime_error("Arms closer than "+std::to_string(live_stop)+" m ("+std::to_string(distance)+" m); both stopped");
         }
       }
     } catch(...) {

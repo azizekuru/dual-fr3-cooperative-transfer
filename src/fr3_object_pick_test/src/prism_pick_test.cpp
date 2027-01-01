@@ -93,7 +93,10 @@ public:
     const bool adaptive=node_->has_parameter("adaptive_fingers") && node_->get_parameter("adaptive_fingers").as_bool();
     std::unique_lock<std::mutex> lock(mutex_);
     const auto start=Wall::now();
-    const bool early=prism_test::waitForFingers(lock,adaptive,stamps_,q_,close,contact_position,position);
+    // Short checks (opt-in): at most 250 ms; the opening checks below still run.
+    const bool short_checks=node_->has_parameter("short_checks") && node_->get_parameter("short_checks").as_bool();
+    const bool early=prism_test::waitForFingers(lock,adaptive,stamps_,q_,close,contact_position,position,
+      std::chrono::milliseconds(short_checks ? 250 : 500));
     if(adaptive) RCLCPP_INFO(node_->get_logger(),"FINGER SETTLE: early=%d wait_ms=%.1f",early,
       std::chrono::duration<double,std::milli>(Wall::now()-start).count());
     for(int i=0;i<2;++i) {
@@ -166,6 +169,13 @@ class Test {
       std::chrono::duration<double>(Wall::now()-begin).count());
   }
   bool null_space_fallback_=false;
+  // Left preplanning (opt-in, FR3_LEFT_PREPLAN=1): while a held leg executes,
+  // the next one is planned in the background from its planned end state. It
+  // is used only if the arm then stands within 0.003 rad of that start;
+  // otherwise, or if that planning failed, the leg is planned again as before.
+  bool left_preplan_=false;
+  struct Preplan {std::future<robot_trajectory::RobotTrajectory> trajectory;Pose goal;};
+  std::optional<Preplan> align_preplan_;
   bool object_timing_=false;
   prism_test::object_timing::Limits object_limits_;
   bool compact_routes_=false;
@@ -604,6 +614,39 @@ class Test {
       tf.linear()=fc::rotation(p).toRotationMatrix();carryGeometry(tf,true);
     }
   }
+  std::optional<Preplan> preplan(const moveit::core::RobotState & start,const Eigen::Vector3d & center,double scale,
+                                 HeldPath kind,double yaw=0) {
+    if(!left_preplan_) return std::nullopt;
+    try {
+      auto s=scene();s->setCurrentState(start);
+      Preplan plan;plan.goal=boxTarget(s->getCurrentState(),center,yaw);
+      plan.trajectory=std::async(std::launch::async,[this,s,goal=plan.goal,scale,kind]{return path(s,goal,scale,true,kind);});
+      return plan;
+    } catch(const std::exception & e) {
+      RCLCPP_INFO(n_->get_logger(),"LEFT PREPLAN SKIPPED: %s",e.what());
+      return std::nullopt;
+    }
+  }
+  std::optional<robot_trajectory::RobotTrajectory> usePreplanned(std::optional<Preplan> & pending,const char * label) {
+    if(!pending) return std::nullopt;
+    auto plan=std::move(*pending);pending.reset();
+    try {
+      auto t=plan.trajectory.get();
+      const auto current=motion_.group().getCurrentState(3);
+      require(bool(current),"Current robot state unavailable");
+      double offset=0;
+      for(const auto & name:current->getJointModelGroup(names_.group)->getVariableNames())
+        offset=std::max(offset,std::abs(current->getVariablePosition(name)-t.getFirstWayPoint().getVariablePosition(name)));
+      if(offset<.003) {
+        RCLCPP_INFO(n_->get_logger(),"LEFT PREPLAN USED: %s (start offset %.4f rad)",label,offset);
+        return t;
+      }
+      RCLCPP_INFO(n_->get_logger(),"LEFT PREPLAN STALE: %s start offset %.4f rad; planning again",label,offset);
+    } catch(const std::exception & e) {
+      RCLCPP_INFO(n_->get_logger(),"LEFT PREPLAN REPLAN: %s (%s)",label,e.what());
+    }
+    return std::nullopt;
+  }
   void execute(robot_trajectory::RobotTrajectory & t,bool holding,bool pair=false) {
     const auto current=motion_.group().getCurrentState(3);
     require(bool(current),"Current robot state unavailable");
@@ -782,8 +825,11 @@ class Test {
   void place() {
     auto & g=motion_.group();
     Eigen::Vector3d above=place_center_;above.z()+=.02;
-    auto s=scene();Pose goal=boxTarget(s->getCurrentState(),above,place_yaw_);
-    auto align=path(s,goal,alignment_scale_,true,HeldPath::table_alignment);
+    Pose goal=align_preplan_ ? align_preplan_->goal : Pose{};
+    auto preplanned=usePreplanned(align_preplan_,"table alignment");
+    Scene s;
+    if(!preplanned) {s=scene();goal=boxTarget(s->getCurrentState(),above,place_yaw_);}
+    auto align=preplanned ? std::move(*preplanned) : path(s,goal,alignment_scale_,true,HeldPath::table_alignment);
     RCLCPP_INFO(n_->get_logger(),"TABLE ALIGN PLAN: scale=%.3f duration=%.3f sim s",alignment_scale_,align.getDuration());
     execute(align,true,early_table_);motion_.waitAt(&goal,.0005,.003);
     if(early_table_) waitForTablePermit(true);
@@ -915,6 +961,8 @@ public:
     geometry_rehearsal_=prism_test::geometryRehearsal(n_);
     if(!n_->has_parameter("null_space_fallback")) n_->declare_parameter("null_space_fallback",false);
     null_space_fallback_=n_->get_parameter("null_space_fallback").as_bool();
+    left_preplan_=n_->has_parameter("left_preplan") && n_->get_parameter("left_preplan").as_bool();
+    if(left_preplan_) RCLCPP_INFO(n_->get_logger(),"LEFT PREPLAN ENABLED: the next held leg is planned during the current one");
     if(null_space_fallback_) RCLCPP_INFO(n_->get_logger(),"NULL-SPACE FALLBACK ENABLED: a stopped straight path is retried with null-space redundancy resolution");
     if(!n_->has_parameter("object_limited_timing")) n_->declare_parameter("object_limited_timing",false);
     if(!n_->has_parameter("object_accel_limit")) n_->declare_parameter("object_accel_limit",.10);
@@ -924,6 +972,10 @@ public:
     object_limits_.alpha=n_->get_parameter("object_angular_accel_limit").as_double();
     require(object_limits_.a>0 && object_limits_.a<=.30 && object_limits_.alpha>0 && object_limits_.alpha<=1.,
       "Invalid object acceleration limits");
+    if(prism_test::realSpeed(n_)) {
+      namespace L=prism_test::limits;
+      object_limits_={L::kRealCarryLinear,L::kRealCarryAngular,L::kRealObjectAccel,L::kRealObjectAngularAccel};
+    }
     if(object_timing_) RCLCPP_INFO(n_->get_logger(),"LEFT OBJECT LIMITED TIMING ENABLED: shelf exit, table carry and table alignment; "
       "object v<=%.2f m/s w<=%.2f rad/s a<=%.2f m/s2 alpha<=%.2f rad/s2",object_limits_.v,object_limits_.w,object_limits_.a,object_limits_.alpha);
     compact_routes_=n_->has_parameter("compact_route_buffers") && n_->get_parameter("compact_route_buffers").as_bool();
@@ -1291,6 +1343,13 @@ public:
     RCLCPP_INFO(n_->get_logger(),"PRISM SHELF EXIT START: 120 mm at lifted height; full rack collisions enabled");
     auto exit=path(scene(),out,shelf_exit_scale_,true,HeldPath::shelf_exit);
     RCLCPP_INFO(n_->get_logger(),"SHELF EXIT PLAN: scale=%.3f duration=%.3f sim s",shelf_exit_scale_,exit.getDuration());
+    // Pipeline legs after the exit: the first is planned during the exit.
+    std::optional<Preplan> high_preplan;Eigen::Vector3d planned_high=Eigen::Vector3d::Zero();
+    if(pipeline_ && stage_!="retreat" && exit.getLastWayPoint().hasAttachedBody(object_id_)) {
+      planned_high=exit.getLastWayPoint().getAttachedBody(object_id_)->getGlobalCollisionBodyTransforms().front().translation();
+      planned_high.z()=stop_.z();
+      high_preplan=preplan(exit.getLastWayPoint(),planned_high,carry_limits_.transitScale(),HeldPath::table_carry);
+    }
     execute(exit,true,paired_.enabled());motion_.waitAt(&out,.001,.003);
     const auto after_exit=tracker_.stable();
     const Eigen::Vector3d moved=fc::point(after_exit)-fc::point(before_exit);
@@ -1312,13 +1371,23 @@ public:
     if(pipeline_) {
       table_monitor_=true;monitor();
       Eigen::Vector3d high=fc::point(final);high.z()=stop_.z();
-      for(const auto & point:{high,stop_}) {
-        auto snapshot=scene();
-        auto goal=boxTarget(snapshot->getCurrentState(),point);
-        auto leg=path(snapshot,goal,carry_limits_.transitScale(),true,HeldPath::table_carry);
+      std::optional<Preplan> next=std::move(high_preplan);
+      if(next) high=planned_high;   // same xy within the exit tolerance
+      for(int i=0;i<2;++i) {
+        const Eigen::Vector3d point=i==0 ? high : stop_;
+        Pose goal=next ? next->goal : Pose{};
+        auto preplanned=usePreplanned(next,i==0 ? "pipeline rise" : "pipeline stop");
+        if(!preplanned) {
+          if(i==0) {high=fc::point(final);high.z()=stop_.z();}
+          const Eigen::Vector3d target=i==0 ? high : stop_;
+          auto snapshot=scene();goal=boxTarget(snapshot->getCurrentState(),target);
+          preplanned=path(snapshot,goal,carry_limits_.transitScale(),true,HeldPath::table_carry);
+        }
+        auto leg=std::move(*preplanned);
+        if(i==0) next=preplan(leg.getLastWayPoint(),stop_,carry_limits_.transitScale(),HeldPath::table_carry);
         execute(leg,true,true);motion_.waitAt(&goal,.001,.003);
         monitor();
-        require((fc::point(tracker_.stable())-point).norm()<.003,"Pipeline carry endpoint error");
+        require((fc::point(tracker_.stable())-(i==0 ? high : stop_)).norm()<.003,"Pipeline carry endpoint error");
       }
       staged_=true;
       RCLCPP_INFO(n_->get_logger(),"PIPELINE STAGED: object=%s y=%.4f",object_id_.c_str(),stop_.y());
@@ -1343,6 +1412,10 @@ public:
     auto across=path(carry_scene,arrival,carry_limits_.transitScale(),true,HeldPath::table_carry,nullptr,false,/*across=*/true);
     RCLCPP_INFO(n_->get_logger(),"LEFT TABLE CARRY PLAN TIMING: wall=%.3f s",
       std::chrono::duration<double>(Wall::now()-table_plan_start).count());
+    if(stage_=="table_place") {
+      Eigen::Vector3d above=place_center_;above.z()+=.02;
+      align_preplan_=preplan(across.getLastWayPoint(),above,alignment_scale_,HeldPath::table_alignment,place_yaw_);
+    }
     execute(across,true,early_table_);motion_.waitAt(&arrival,.001,.003);hold();
     const auto arrived=tracker_.stable();monitor();
     const double error=(fc::point(arrived)-carry_target_).norm();

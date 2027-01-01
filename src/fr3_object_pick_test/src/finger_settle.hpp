@@ -41,14 +41,14 @@ public:
 // Return with the feedback lock held for the original final checks.
 inline bool waitForFingers(std::unique_lock<std::mutex> & lock, bool enabled,
                           const std::array<std::chrono::steady_clock::time_point,2> & stamps,
-                          const std::array<double,2> & q, bool close, double half, double target) {
-  using namespace std::chrono_literals;
+                          const std::array<double,2> & q, bool close, double half, double target,
+                          std::chrono::milliseconds limit=std::chrono::milliseconds(500)) {
   using Clock=std::chrono::steady_clock;
-  const auto begin=Clock::now(), deadline=begin+500ms;
+  const auto begin=Clock::now(), deadline=begin+limit;
   FingerWindow window(begin);
   while(Clock::now()<deadline) {
     lock.unlock();
-    std::this_thread::sleep_until(enabled ? std::min(deadline,Clock::now()+20ms) : deadline);
+    std::this_thread::sleep_until(enabled ? std::min(deadline,Clock::now()+std::chrono::milliseconds(20)) : deadline);
     lock.lock();
     const auto now=Clock::now();
     if(enabled && now<deadline && window.ready(now,stamps,q,close,half,target)) return true;

@@ -23,6 +23,14 @@ Değişiklikler:
 - Nesne temas mesajları ve yüzeydeki nesne teması model adının tam
   `<id>::` önekiyle eşleşir. `prism_a2`, `prism_a` olarak kabul edilmez.
   Raf/masa üzerindeki robot teması gözlemi diğer nesneler için kapanmaz.
+- `BoxTracker::freshStamped()` en yeni pozu Gazebo zaman damgasıyla verir
+  (zaman hizalı kayma kontrolü için).
+- `scene()` MoveIt `PlanningSceneInterface` yerine `SceneClient` döndürür.
+  Aynı çağrılar (`getAttachedObjects`, `applyCollisionObject`,
+  `applyAttachedCollisionObject`, `applyPlanningScene`) her istekte en çok
+  5 s bekler ve 3 kez dener; cevap yük altında kaybolursa düğüm sonsuza
+  kadar takılmaz. Tekrarlanan yazma reddedilirse sahnenin son hali kontrol
+  edilir.
 - Hareket geometrisi, kuvvetler, sürtünme, hız/ivme ve güvenlik sınırları
   bu kimlik uyarlaması nedeniyle değiştirilmez.
 
