@@ -145,6 +145,8 @@ inline void configureFreeMotion(const rclcpp::Node::SharedPtr & node,
   double acceleration=stage1 ? L::kFreeStage1Acceleration : ((fast || adaptive) ? L::kFreeFastAcceleration : L::kFreeSlowAcceleration);
   const bool adapting=adaptive;
   motion.setAdaptiveFreeSpeed(adapting,L::kFreeSlowVelocity,L::kFreeSlowAcceleration,L::kFreeFastClearance);
+  const bool partial=adapting && node->has_parameter("partial_free_speed") && node->get_parameter("partial_free_speed").as_bool();
+  motion.setPartialFreeSpeed(partial);
   group.setMaxVelocityScalingFactor(velocity);
   group.setMaxAccelerationScalingFactor(acceleration);
   RCLCPP_INFO(node->get_logger(),"FREE MOTION: group=%s velocity=%.2f acceleration=%.2f%s",

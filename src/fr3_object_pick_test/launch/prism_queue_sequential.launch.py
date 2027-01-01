@@ -257,6 +257,7 @@ def setup(context):
                             'geometry_rehearsal': enabled('FR3_GEOMETRY_REHEARSAL'),
                             'null_space_fallback': enabled('FR3_NULLSPACE_FALLBACK'),
                             'adaptive_free_speed': enabled('FR3_ADAPTIVE_FREE_SPEED'),
+                            'partial_free_speed': os.environ.get('FR3_PARTIAL_FREE_SPEED') == '1',
                             'preview_transit': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_TRANSIT') == '1',
                             'preview_entry': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_PREVIEW_ENTRY') == '1',
                             'reduce_turn_timing': not live and not occupied_table_probe and os.environ.get('FR3_PROFILE_TURN_TIMING') == '1',

@@ -103,6 +103,11 @@ public:
   void setAdaptiveFreeSpeed(bool enabled, double slow_velocity, double slow_acceleration,
     double fast_clearance);
   bool adaptiveFreeSpeed() const {return adaptive_free_speed_;}
+  // Partial adaptive speed: instead of retiming the whole route, stretch time
+  // only around the waypoints closer than fast_clearance, with smooth ramps so
+  // the arm never stops. Falls back to the whole-route slow timing when the
+  // stretched timing would accelerate harder than the fast timing did.
+  void setPartialFreeSpeed(bool enabled) {partial_free_speed_ = enabled;}
   void adaptFreeSpeed(Group::Plan & plan);
 
   // Planning-scene box (world object, attached copy, allowed collisions).
@@ -200,6 +205,8 @@ private:
   double max_linear_speed_ = 0.0, last_peak_linear_ = 0.0;
   std::function<void()> before_plan_, before_execute_;
   bool adaptive_free_speed_ = false;
+  bool partial_free_speed_ = false;
+  bool stretchNearObstacles(Group::Plan & plan, const std::vector<double> & clearance, double slow_s);
   std::vector<std::pair<std::string, double>> assumed_;
   double slow_velocity_ = 0.15, slow_acceleration_ = 0.10, fast_clearance_ = 0.05;
   std::unique_ptr<Group> group_;

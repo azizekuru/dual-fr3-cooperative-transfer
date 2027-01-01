@@ -763,13 +763,17 @@ void ArmMotion::adaptFreeSpeed(Group::Plan & plan)
   request.acm = &scene->getAllowedCollisionMatrix();
   double world = std::numeric_limits<double>::infinity(), robot = world;
   const size_t count = route.getWayPointCount();
-  for (size_t i = 0; i < count; i = (i + 2 < count || i + 1 == count) ? i + 2 : count - 1) {
+  // Partial mode needs every waypoint's clearance; whole-route mode only the minimum.
+  std::vector<double> per_point(count, std::numeric_limits<double>::infinity());
+  const size_t stride = partial_free_speed_ ? 1 : 2;
+  for (size_t i = 0; i < count; i = (i + stride < count || i + 1 == count) ? i + stride : count - 1) {
     auto state = route.getWayPoint(i);state.update();
     collision_detection::DistanceResult to_world, to_robot;
     scene->getCollisionEnv()->distanceRobot(request, to_world, state);
     scene->getCollisionEnv()->distanceSelf(request, to_robot, state);
     world = std::min(world, to_world.minimum_distance.distance);
     robot = std::min(robot, to_robot.minimum_distance.distance);
+    per_point[i] = std::min(to_world.minimum_distance.distance, to_robot.minimum_distance.distance);
   }
   const double clearance = std::min(world, robot);
   const double fast_s = planDuration(plan);
@@ -780,9 +784,100 @@ void ArmMotion::adaptFreeSpeed(Group::Plan & plan)
   }
   trajectory_processing::TimeOptimalTrajectoryGeneration timing;
   require(timing.computeTimeStamps(route, slow_velocity_, slow_acceleration_), "Adaptive free-speed retiming failed");
+  if (partial_free_speed_) {
+    const double slow_s = route.getDuration();
+    if (stretchNearObstacles(plan, per_point, slow_s)) {return;}
+  }
   route.getRobotTrajectoryMsg(plan.trajectory);
   RCLCPP_INFO(node_->get_logger(), "ADAPTIVE FREE SPEED: slow, clearance %.3f m (world %.3f, robot %.3f) < %.3f, %.2f -> %.2f s",
     clearance, world, robot, fast_clearance_, fast_s, planDuration(plan));
+}
+
+bool ArmMotion::stretchNearObstacles(Group::Plan & plan, const std::vector<double> & clearance, double slow_s)
+{
+  auto & points = plan.trajectory.joint_trajectory.points;
+  const size_t n = points.size();
+  const double fast_s = planDuration(plan);
+  if (n < 2 || clearance.size() != n || !(fast_s > 0) || !(slow_s > fast_s)) {return false;}
+  for (const auto & p : points) {
+    if (p.velocities.size() != p.positions.size() || p.accelerations.size() != p.positions.size()) {return false;}
+  }
+  const auto seconds = [](const trajectory_msgs::msg::JointTrajectoryPoint & p) {
+    return rclcpp::Duration(p.time_from_start).seconds();};
+  std::vector<double> t(n), near;
+  double spacing = 0;
+  for (size_t i = 0; i < n; ++i) {
+    t[i] = seconds(points[i]);
+    if (i) {spacing = std::max(spacing, t[i] - t[i - 1]);}
+    if (clearance[i] < fast_clearance_) {near.push_back(t[i]);}
+  }
+  if (near.empty()) {return false;}
+  // Slow-down factor K: near obstacles the joints must stay within the slow
+  // scaling (velocity and acceleration), and the factor is at least the
+  // whole-route slow/fast duration ratio.
+  const auto & names = plan.trajectory.joint_trajectory.joint_names;
+  double K = slow_s / fast_s;
+  for (size_t i = 0; i < n; ++i) {
+    if (clearance[i] >= fast_clearance_) {continue;}
+    for (size_t j = 0; j < names.size() && j < points[i].positions.size(); ++j) {
+      const auto & b = group_->getRobotModel()->getVariableBounds(names[j]);
+      if (b.velocity_bounded_ && b.max_velocity_ > 0) {
+        K = std::max(K, std::abs(points[i].velocities[j]) / (slow_velocity_ * b.max_velocity_));
+      }
+      if (b.acceleration_bounded_ && b.max_acceleration_ > 0) {
+        K = std::max(K, std::sqrt(std::abs(points[i].accelerations[j]) / (slow_acceleration_ * b.max_acceleration_)));
+      }
+    }
+  }
+  double peak_fast = 0;
+  for (const auto & p : points) {for (double a : p.accelerations) {peak_fast = std::max(peak_fast, std::abs(a));}}
+  for (double ramp : {0.6, 1.2, 2.4}) {
+    // k(t)=K within one waypoint spacing of a near point, smoothstep down to 1
+    // over `ramp` seconds of the fast timing. k and dk/dt stay continuous.
+    const auto k = [&](double time) {
+      double weight = 0;
+      for (double c : near) {
+        const double d = std::abs(time - c);
+        const double x = (d - spacing) / ramp;
+        weight = std::max(weight, d <= spacing ? 1. : x >= 1 ? 0. : 1 - x * x * (3 - 2 * x));
+      }
+      return 1 + (K - 1) * weight;
+    };
+    const double h = 1e-4;
+    std::vector<double> tau(n, 0.);
+    for (size_t i = 1; i < n; ++i) {
+      const int steps = 40;double sum = 0;
+      for (int s = 0; s < steps; ++s) {
+        const double a = t[i - 1] + (t[i] - t[i - 1]) * s / steps, b = t[i - 1] + (t[i] - t[i - 1]) * (s + 1) / steps;
+        sum += 0.5 * (k(a) + k(b)) * (b - a);
+      }
+      tau[i] = tau[i - 1] + sum;
+    }
+    auto stretched = points;double peak = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const double ki = k(t[i]), dk = (k(t[i] + h) - k(t[i] - h)) / (2 * h);
+      for (size_t j = 0; j < stretched[i].positions.size(); ++j) {
+        const double v = points[i].velocities[j], a = points[i].accelerations[j];
+        stretched[i].velocities[j] = v / ki;
+        stretched[i].accelerations[j] = a / (ki * ki) - v * dk / (ki * ki * ki);
+        peak = std::max(peak, std::abs(stretched[i].accelerations[j]));
+      }
+      stretched[i].time_from_start = rclcpp::Duration::from_seconds(tau[i]);
+    }
+    // Never accelerate harder than the fast timing already did.
+    if (peak > peak_fast + 1e-9) {continue;}
+    // The stretched route must not end up slower than the whole-route slow timing.
+    if (tau.back() >= slow_s) {break;}
+    size_t slowed = 0;
+    for (size_t i = 0; i < n; ++i) {slowed += k(t[i]) > 1.001;}
+    points = std::move(stretched);
+    RCLCPP_INFO(node_->get_logger(),
+      "ADAPTIVE FREE SPEED: partial, %zu/%zu waypoints closer than %.3f m, %zu slowed x%.2f (ramp %.1f s), %.2f -> %.2f s (whole-route slow %.2f s)",
+      near.size(), n, fast_clearance_, slowed, K, ramp, fast_s, planDuration(plan), slow_s);
+    return true;
+  }
+  RCLCPP_INFO(node_->get_logger(), "ADAPTIVE FREE SPEED: partial timing not better or too abrupt; whole-route slow");
+  return false;
 }
 
 void ArmMotion::executePlan(const PlanOptions & options, const Accept & accept, const Run & run)
