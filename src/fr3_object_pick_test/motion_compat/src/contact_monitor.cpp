@@ -154,6 +154,12 @@ bool ContactMonitor::anyBoxContactSeen() const
   std::lock_guard<std::mutex> lock(mutex_);return any_seen_;
 }
 
+void ContactMonitor::clearLatched()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  unexpected_ = false;carry_contact_ = false;robot_touched_.clear();
+}
+
 bool ContactMonitor::unexpected() const
 {
   std::lock_guard<std::mutex> lock(mutex_);return unexpected_;

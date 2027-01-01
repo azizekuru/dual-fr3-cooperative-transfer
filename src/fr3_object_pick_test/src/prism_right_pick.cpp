@@ -5,6 +5,8 @@
 #include <mutex>
 #include <limits>
 #include <optional>
+#include <fstream>
+#include <filesystem>
 #include <control_msgs/action/gripper_command.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -547,13 +549,10 @@ class RightPick {
       for(int k=1;k<samples;++k) {a.interpolate(b,double(k)/samples,p);p.update();validate(s,p,motion.names());}
     }
   }
-  void parkLeft() {
-    require(!external_left_parking_,"Left parking belongs to the coordinator in external mode");
-    left_.checkStartState("LEFT BEFORE RIGHT PRISM PICK");
-    auto s=scene(left_);auto & g=left_.group();
-    const std::vector<double> ready_pose(prism::LeftParkEvidence::target.begin(),prism::LeftParkEvidence::target.end());
-    // Direct transit goes to the next pregrasp; ready is always the fallback.
-    const auto route=[&](const moveit::core::RobotState & start,const char * when,int attempts)->std::optional<fc::Group::Plan> {
+  // Direct transit goes to the next pregrasp; ready is always the fallback.
+  std::optional<fc::Group::Plan> parkRoute(const Scene & s,const moveit::core::RobotState & start,const char * when,int attempts) {
+      auto & g=left_.group();
+      const std::vector<double> ready_pose(prism::LeftParkEvidence::target.begin(),prism::LeftParkEvidence::target.end());
       if(!left_park_target_.empty()) {
         try {
           g.setJointValueTarget(left_park_target_);
@@ -571,6 +570,80 @@ class RightPick {
         RCLCPP_WARN(n_->get_logger(),"LEFT PARK ROUTE (%s) rejected: %s",when,e.what());
       }
       return std::nullopt;
+  }
+  // Early park (opt-in): the node starts with the left task, waits for the
+  // planned table-retreat end joints, plans the park from there while the left
+  // actor retreats and verifies, then runs it as soon as the left task passed.
+  // Before moving, the route is checked again on a fresh scene (right arm and
+  // objects as they are now) and the left arm must be at the shared retreat
+  // joints; otherwise the park is planned normally.
+  std::string retreat_joints_file_,left_done_file_;
+  void awaitFile(const std::string & file,double budget_s,const char * what) {
+    prism_test::SimDeadline deadline(n_->get_clock(),budget_s);
+    while(!std::filesystem::exists(file)) {
+      require(rclcpp::ok(),std::string("Interrupted while waiting for ")+what);
+      deadline.check(std::string("Timeout waiting for ")+what);
+      std::this_thread::sleep_for(50ms);
+    }
+  }
+  std::vector<double> awaitRetreatJoints() {
+    const auto begin=Wall::now();
+    awaitFile(retreat_joints_file_,900.,"the left table retreat joints");
+    std::ifstream in(retreat_joints_file_);std::vector<double> joints;double v;
+    while(in>>v) joints.push_back(v);
+    require(joints.size()==7 && std::all_of(joints.begin(),joints.end(),[](double x){return std::isfinite(x);}),
+      "Invalid shared left retreat joints");
+    RCLCPP_INFO(n_->get_logger(),"EARLY PARK: retreat joints received after %.1f s; preplanning the park",
+      std::chrono::duration<double>(Wall::now()-begin).count());
+    return joints;
+  }
+  void parkLeftPreplanned(const std::vector<double> & retreat) {
+    require(!external_left_parking_,"Left parking belongs to the coordinator in external mode");
+    auto & g=left_.group();
+    std::optional<fc::Group::Plan> parking;
+    left_.assumeJoints(left_names_.group,retreat);
+    try {
+      auto s=scene(left_);
+      g.setPlanningTime(2);
+      parking=parkRoute(s,s->getCurrentState(),"preplanned from the shared table retreat",1);
+    } catch(const std::exception & e) {
+      RCLCPP_WARN(n_->get_logger(),"EARLY PARK: preplan failed: %s",e.what());parking.reset();
+    }
+    g.setPlanningTime(10);left_.clearAssumedJoints();
+    const auto begin=Wall::now();
+    awaitFile(left_done_file_,600.,"the left task result");
+    const double waited=std::chrono::duration<double>(Wall::now()-begin).count();
+    // The left fingers touched the object during its release: that belonged
+    // to the left actor. Start this actor's contact record now, then check.
+    contacts_.clearLatched();if(shelf_contacts_) shelf_contacts_->clearLatched();
+    std::this_thread::sleep_for(300ms);resting();
+    if(parking) {
+      try {
+        left_.checkStartState("LEFT BEFORE PREPLANNED PARK");
+        auto s=scene(left_);const auto & now=s->getCurrentState();
+        std::vector<double> q;now.copyJointGroupPositions(left_names_.group,q);
+        require(q.size()==retreat.size(),"Missing left joint state");
+        double offset=0;for(size_t i=0;i<q.size();++i) offset=std::max(offset,std::abs(q[i]-retreat[i]));
+        require(offset<.005,"left arm is not at the shared retreat joints ("+std::to_string(offset)+" rad)");
+        checkPlan(left_,s,*parking,now);
+        g.setStartStateToCurrentState();
+        RCLCPP_INFO(n_->get_logger(),"EARLY PARK: preplanned route revalidated on a fresh scene after %.1f s wait (start offset %.4f rad), route=%.3f s",
+          waited,offset,planSeconds(*parking));
+        execute(left_,parking->trajectory,false);left_.waitAt(nullptr);
+        resting();RCLCPP_INFO(n_->get_logger(),"PRISM LEFT PARK PASSED");
+        return;
+      } catch(const std::exception & e) {
+        RCLCPP_WARN(n_->get_logger(),"EARLY PARK FALLBACK: %s; planning the park now",e.what());
+      }
+    } else RCLCPP_WARN(n_->get_logger(),"EARLY PARK FALLBACK: no preplanned route; planning the park now");
+    parkLeft();
+  }
+  void parkLeft() {
+    require(!external_left_parking_,"Left parking belongs to the coordinator in external mode");
+    left_.checkStartState("LEFT BEFORE RIGHT PRISM PICK");
+    auto s=scene(left_);auto & g=left_.group();
+    const auto route=[&](const moveit::core::RobotState & start,const char * when,int attempts) {
+      return parkRoute(s,start,when,attempts);
     };
     // The table retreat already cleared the fingers from the placed object:
     // plan the checked free route from there first, with a short planning
@@ -1087,6 +1160,9 @@ public:
     if(!n->has_parameter("return_after_clearance")) n->declare_parameter("return_after_clearance",false);
     return_after_clearance_=n->get_parameter("return_after_clearance").as_bool();
     plan_during_left_park_=n->has_parameter("plan_during_left_park") && n->get_parameter("plan_during_left_park").as_bool();
+    if(n->has_parameter("retreat_joints_file")) retreat_joints_file_=n->get_parameter("retreat_joints_file").as_string();
+    if(n->has_parameter("left_done_file")) left_done_file_=n->get_parameter("left_done_file").as_string();
+    require(retreat_joints_file_.empty()==left_done_file_.empty(),"Early park needs both the retreat and the done file");
     if(n->has_parameter("left_park_target")) {
       left_park_target_=n->get_parameter("left_park_target").as_double_array();
       require(left_park_target_.size()==7 && std::all_of(left_park_target_.begin(),left_park_target_.end(),[](double v){return std::isfinite(v);}),
@@ -1211,13 +1287,22 @@ public:
       prism_test::configureFreeMotion(n_,*m);
       require(m->group().startStateMonitor(15),"Right handoff state monitor unavailable");
     }
+    // Early park: the checks below need the object released on the pedestal.
+    std::vector<double> early_retreat;
+    if(parking_only && !retreat_joints_file_.empty()) early_retreat=awaitRetreatJoints();
     require(right_.scene().getAttachedObjects({object_id_}).empty(),"Left prism still attached in planning scene");
     initial_=box_.stable();require((fc::point(initial_)-expected_).norm()<.003,"Physical prism not at verified placement location");
     const auto deadline=Wall::now()+5s;while(!support() && Wall::now()<deadline) std::this_thread::sleep_for(100ms);
-    resting();require(right_.scene().applyCollisionObject(object(initial_)),"Right exact prism scene update failed");
+    // Early park: the left actor is still releasing and verifies its own
+    // contacts; the full check runs after the left task passed.
+    if(early_retreat.empty()) resting();
+    require(right_.scene().applyCollisionObject(object(initial_)),"Right exact prism scene update failed");
     right_.setBoxCollisions({{"table_link",true},{left_names_.left_finger,false},{left_names_.right_finger,false},{left_names_.hand,false},
       {names_.left_finger,false},{names_.right_finger,false},{names_.hand,false}});
-    if(parking_only) {parkLeft();verifyLeftParked();return;}
+    if(parking_only) {
+      if(!early_retreat.empty()) parkLeftPreplanned(early_retreat);else parkLeft();
+      verifyLeftParked();return;
+    }
     if(!waiting_left_object_.empty()) {
       const auto observed=scene(right_);
       const auto & state=observed->getCurrentState();

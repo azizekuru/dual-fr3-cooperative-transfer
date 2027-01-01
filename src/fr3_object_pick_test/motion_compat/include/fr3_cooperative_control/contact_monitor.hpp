@@ -53,6 +53,8 @@ public:
 
   bool anyBoxContactSeen() const;
   bool unexpected() const;         // box touched a robot link other than this arm's fingers
+  // Forget latched contact findings (e.g. another actor's release before this one starts).
+  void clearLatched();
   bool carryContact() const;       // box touched anything but the fingers while carried
   bool robotTouched(const std::string & surface) const;
   bool fingersFresh(std::chrono::milliseconds age) const;

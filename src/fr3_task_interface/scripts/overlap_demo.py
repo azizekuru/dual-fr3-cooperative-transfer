@@ -104,6 +104,7 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False, mixe
     waiting = None
     first_stamp = last_stamp = None
     reliable = True
+    holds = set()
     with (run / 'run.log').open() as stream:
         for line in stream:
             stamp = re.search(r'\[INFO\]\s+\[(\d+\.\d+)\]', line)
@@ -130,10 +131,14 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False, mixe
             match = re.search(r'PAIRED PICKUP: left task (\d+), right task (\d+)', line)
             if match:
                 records.append(('pair', *map(int, match.groups())))
+            match = re.search(r'PAIRED HOLD: segment=(\d+)', line)
+            if match:
+                # Declared hold: one arm stands on purpose (direct left transit).
+                holds.add(int(match.group(1)))
             match = re.search(r'PAIRED PASSED: segment=(\d+) overlap_samples=(\d+)', line)
             if match:
                 segment, samples = map(int, match.groups())
-                if samples < 3:
+                if samples < 3 and segment not in holds:
                     raise ValueError(f'{segment}. harekette yetersiz ortak hareket örneği.')
                 records.append(('segment', segment))
                 if stamp and segment in starts:

@@ -4,6 +4,8 @@
 #include <optional>
 #include <sstream>
 #include <iomanip>
+#include <fstream>
+#include <cstdio>
 #include <thread>
 #include <mutex>
 #include <limits>
@@ -758,6 +760,21 @@ class Test {
     carry_target_.z()=nominal_height;
     throw std::runtime_error("No checked deferred table route from the held posture");
   }
+  // Early park (opt-in): the park actor plans from the planned retreat end
+  // while this actor retreats and verifies. Written atomically (rename).
+  std::string retreat_joints_file_;
+  void shareRetreatJoints(const robot_trajectory::RobotTrajectory & retreat) {
+    if(retreat_joints_file_.empty()) return;
+    std::vector<double> q;retreat.getLastWayPoint().copyJointGroupPositions(names_.group,q);
+    const std::string temporary=retreat_joints_file_+".tmp";
+    {
+      std::ofstream out(temporary);out<<std::setprecision(17);
+      for(double v:q) out<<v<<' ';
+      out<<'\n';require(bool(out),"Could not write the shared retreat joints");
+    }
+    require(std::rename(temporary.c_str(),retreat_joints_file_.c_str())==0,"Could not publish the shared retreat joints");
+    RCLCPP_INFO(n_->get_logger(),"EARLY PARK: retreat end joints shared with the park actor");
+  }
   void place() {
     auto & g=motion_.group();
     Eigen::Vector3d above=place_center_;above.z()+=.02;
@@ -803,6 +820,7 @@ class Test {
     goal.position.x+=out.x();goal.position.y+=out.y();goal.position.z+=out.z();
     auto retreat=path(scene(),goal,retreat_scale_,true);
     RCLCPP_INFO(n_->get_logger(),"EMPTY RETREAT PLAN: scale=%.3f duration=%.3f sim s",retreat_scale_,retreat.getDuration());
+    shareRetreatJoints(retreat);
     execute(retreat,false);motion_.waitAt(&goal,.001,.003);
     motion_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});
     motion_.checkStartState("PRISM RELEASED");
@@ -842,6 +860,7 @@ public:
     table_wait_seconds_=static_cast<int>(table_wait);
     require(!defer_table_plan_ || pause_before_table_,"Deferred table planning requires the coordinator gate");
     table_gate_service_=n->get_parameter("table_gate_service").as_string();
+    if(n->has_parameter("retreat_joints_file")) retreat_joints_file_=n->get_parameter("retreat_joints_file").as_string();
     require(!pause_before_table_ || (stage_=="table_place" && table_gate_service_.rfind("/prism_queue/session_",0)==0),
       "Staged left mode requires table_place and a session-scoped gate service");
     require(stage_=="pick" || stage_=="retreat" || stage_=="table_hold" || stage_=="table_place","Invalid prism test stage");
