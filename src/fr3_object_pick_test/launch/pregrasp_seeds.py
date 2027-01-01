@@ -34,7 +34,16 @@ def _override(name):
         return None
 
 
+def enabled():
+    """FR3_PREGRASP_SEEDS=0 ignores every recorded seed (left and right): each
+    task then searches its postures from scratch. Explicit FR3_PROFILE_*SEED_*
+    overrides still apply."""
+    return os.environ.get('FR3_PREGRASP_SEEDS', '1') != '0'
+
+
 def load():
+    if not enabled():
+        return {}
     with _path().open() as stream:
         return yaml.safe_load(stream) or {}
 

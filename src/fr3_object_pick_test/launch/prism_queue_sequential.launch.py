@@ -35,6 +35,7 @@ from prism_queue_scene import queue_inventory, scene_objects, object_model
 
 def setup(context):
     seeds = pregrasp_seeds.load()
+    print(f"PREGRASP SEEDS: {'recorded seeds in use' if pregrasp_seeds.enabled() else 'disabled (FR3_PREGRASP_SEEDS=0); every task searches from scratch'}")
     legacy = legacy_module();legacy.refuse_running_simulation()
     source = Path(LaunchConfiguration('state').perform(context)).expanduser().resolve()
     report = Path(LaunchConfiguration('report').perform(context)).expanduser().resolve()
