@@ -113,6 +113,17 @@ def main():
                     raise RuntimeError('Left-stage coordinator timeout')
             raise RuntimeError('Left-stage coordinator timeout')
         wait(lambda:gate.service_is_ready() and scene.service_is_ready())
+        if manifest.get('independent') is True and manifest.get('right_held'):
+            # Zone-lock mode: the right arm does not pause for this gate. Wait
+            # (do not fail) until its object has left the shared table.
+            right_id=manifest['right_held']
+            clear_y=manifest['table_center'][1]+manifest['table_size'][1]/2+.13
+            def right_clear():
+                p=poses.get(right_id)
+                return p is not None and 0<=time.monotonic()-received.get(right_id,-1e9)<1 and p[0][1]>=clear_y
+            node.get_logger().info('ZONE LOCK GATE: waiting until the right object is clear of the shared table')
+            wait(right_clear)
+            node.get_logger().info('ZONE LOCK GATE: right object clear of the shared table')
         node.get_logger().info('LEFT TABLE GATE HOLD CHECK: checking object poses and joint feedback')
         start=time.monotonic()
         adaptive = (manifest.get('adaptive_gate') is True and not manifest.get('clearance_object')
@@ -134,7 +145,8 @@ def main():
                         f'{arm}: count={len(rows)} span={rows[-1][0]-rows[0][0]:.3f}s age={now-rows[-1][0]:.3f}s'
                         if rows else f'{arm}: no samples' for arm, rows in joint_samples.items())
                     raise RuntimeError('Adaptive table gate missing fresh simulation feedback — ' + evidence)
-                return gate_window_ready(now-start,start_ns,sim,joint_stamp,stamps,ids,joint_samples,now)
+                return gate_window_ready(now-start,start_ns,sim,joint_stamp,stamps,ids,joint_samples,now,
+                                         independent=manifest.get('independent') is True)
             wait(window_ready)
             node.get_logger().info(f'ADAPTIVE GATE WINDOW: wall={time.monotonic()-start:.3f} s')
         else:
@@ -145,6 +157,8 @@ def main():
         def feedback_ready():
             now=time.monotonic()
             for arm in ('right','left') if check_both else ('right',):
+                if arm=='right' and manifest.get('independent') is True:
+                    continue  # zone-lock mode: the right arm keeps moving
                 samples=joint_samples[arm]
                 if not has_feedback_window(samples,now):
                     return False

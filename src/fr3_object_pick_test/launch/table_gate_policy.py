@@ -14,8 +14,11 @@ def has_feedback_window(samples, now):
             and 0 <= now - samples[-1][0] < 1)
 
 
-def gate_window_ready(elapsed, start_ns, now_ns, joint_stamps, pose_stamps, ids, samples, now):
-    """Only newly observed feedback can shorten the fixed wait in fast simulation."""
+def gate_window_ready(elapsed, start_ns, now_ns, joint_stamps, pose_stamps, ids, samples, now, independent=False):
+    """Only newly observed feedback can shorten the fixed wait in fast simulation.
+
+    independent (zone-lock mode): the right arm may keep moving; only its
+    feedback must be fresh."""
     if elapsed < 1.0 or start_ns <= 0 or now_ns - start_ns < 600_000_000:
         return False
     for stamps, keys in ((joint_stamps, ('left', 'right')), (pose_stamps, ids)):
@@ -28,6 +31,8 @@ def gate_window_ready(elapsed, start_ns, now_ns, joint_stamps, pose_stamps, ids,
         if not has_feedback_window(samples[arm], now):
             complete = False
             continue
+        if independent and arm == 'right':
+            continue
         validate_stationary(samples[arm], now, arm)
     return complete
 
@@ -35,6 +40,9 @@ def gate_window_ready(elapsed, start_ns, now_ns, joint_stamps, pose_stamps, ids,
 def validate_gate(manifest, poses, received, right_samples, attached, world_ids, now, *, expected_table_object=None):
     held = manifest['object_id']
     right = manifest.get('right_held')
+    # Zone-lock mode: the right arm does not stop for this gate. Its object
+    # must only be clear of the shared table, carried or already placed.
+    independent = manifest.get('independent') is True
     above = manifest.get('above_pedestal')
     ids = {r['object_id'] for r in manifest['objects']}
     required = [(held, 'left_fr3v2_hand_tcp')]
@@ -43,7 +51,10 @@ def validate_gate(manifest, poses, received, right_samples, attached, world_ids,
     if right is not None:
         required.append((right,'right_fr3v2_hand_tcp'))
     if sorted(attached) != sorted(required):
-        raise ValueError('Unexpected held objects or TCP links')
+        placed = independent and right is not None and sorted(attached) == sorted(required[:1]) and right in world_ids
+        if not placed:
+            raise ValueError('Unexpected held objects or TCP links')
+        required = required[:1]
     carried = {item[0] for item in required}
     if carried & world_ids or not (ids-carried).issubset(world_ids):
         raise ValueError('Idle object obstacles missing or held object duplicated in world')
@@ -53,6 +64,11 @@ def validate_gate(manifest, poses, received, right_samples, attached, world_ids,
             raise ValueError('Object pose stale or missing: '+key)
         position, quaternion = poses[key]
         expected = list(record['center'])
+        if key == right and independent:
+            clear_y = manifest['table_center'][1]+manifest['table_size'][1]/2+.13
+            if not all(math.isfinite(x) for x in position) or position[1] < clear_y:
+                raise ValueError('Right object not clear of shared table')
+            continue
         if key == right:
             expected = manifest['right_entry']
             if (len(expected)!=3 or not all(math.isfinite(v) for v in expected) or
@@ -93,7 +109,8 @@ def validate_gate(manifest, poses, received, right_samples, attached, world_ids,
             raise ValueError('Left object not above pedestal')
         if on_table and key != expected_table_object and not (key == held and above is not None):
             raise ValueError('Shared table area is occupied: '+key)
-    validate_stationary(right_samples, now, 'right')
+    if not independent:
+        validate_stationary(right_samples, now, 'right')
 
 
 def validate_stationary(samples, now, arm):

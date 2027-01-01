@@ -15,7 +15,7 @@ def enabled(name):
     return os.environ.get(name, '1') != '0'
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction, IncludeLaunchDescription, RegisterEventHandler, LogInfo, EmitEvent, TimerAction
-from launch.event_handlers import OnProcessExit, OnProcessStart, OnShutdown
+from launch.event_handlers import OnProcessExit, OnProcessIO, OnProcessStart, OnShutdown
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, EnvironmentVariable
@@ -201,10 +201,20 @@ def setup(context):
     actions.append(Node(package='ros_gz_bridge',executable='parameter_bridge',output='screen',arguments=bridge_args,remappings=remaps))
     expected = {r['object_id']:r for r in records}
     paired_action = f'/prism_queue/session_{session}/paired_motion'
+    # Zone lock (opt-in, with park overlap): the arms move independently. The
+    # executor drives both arm controllers, every motion goes through it, and
+    # the shared table is guarded by the coordinator gates, which wait for the
+    # right object to leave the table instead of requiring the right arm to stop.
+    zone_lock = (overlap and coordinated_parking and os.environ.get('FR3_PARK_OVERLAP') == '1'
+                 and os.environ.get('FR3_ZONE_LOCK') == '1')
+    status['zone_lock'] = zone_lock
+    solo = {'queue_solo_action': paired_action} if zone_lock else {}
+    if zone_lock:
+        print('ZONE LOCK: arms move independently; the shared table is guarded by the gates', flush=True)
     if overlap:
         actions.append(Node(package='fr3_object_pick_test', executable='prism_queue_motion_executor',
                             name='paired_motion', output='screen', parameters=[moveit.to_dict(),
-                            {'use_sim_time': True, 'queue_motion_action': paired_action}]))
+                            {'use_sim_time': True, 'queue_motion_action': paired_action, 'independent': zone_lock}]))
     left_nodes,right_nodes,park_nodes = [],[],[]
     # Park overlap (opt-in): start the next right and left actors together with
     # the left park. They plan assuming the left arm at ready and wait for the
@@ -226,8 +236,20 @@ def setup(context):
             return {}
         return {'retreat_joints_file': str(folder/f'left_retreat_{index}.txt'),
                 'left_done_file': str(folder/f'left_done_{index}')}
-    def with_park(index):
-        return [park_nodes[index]] if early_park else []
+    # The park actor is started late, when its left task begins seating the
+    # object on the pedestal (~10 s before the retreat), so it does not load
+    # the machine during the whole left task. If that line is never seen, it
+    # starts after the left task as before.
+    park_started, left_output = set(), {}
+    def start_park_early(index, event):
+        if index in park_started:
+            return []
+        text = left_output.get(index, '') + event.text.decode(errors='ignore')
+        left_output[index] = text[-300:]
+        if 'PRISM SEAT step=0 ' not in text:
+            return []
+        park_started.add(index)
+        return [LogInfo(msg=f'EARLY PARK START: task {index+1}; left seating began'), park_nodes[index]]
     def transit_pose(index):
         if not direct_transit or not 0 <= index < len(tasks):
             return {}
@@ -315,7 +337,7 @@ def setup(context):
                                 'plan_during_left_park':park_overlap and paired_left,
                                 **({'retreat_joints_file':early_park_files(index)['retreat_joints_file']} if early_park else {}),
                                 **(transit_pose(index) if paired_left else {}),
-                                'table_gate_service':gate_services[index], **forecast}]))
+                                'table_gate_service':gate_services[index], **forecast, **solo}]))
         right_seed = pregrasp_seeds.right_seeds(seeds, task['object_profile'], task['target'])
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
             parameters=params+[right_seed,{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
@@ -333,9 +355,9 @@ def setup(context):
                                 'direct_right_approach':enabled('FR3_DIRECT_RIGHT_APPROACH'),
                                 'reduce_route_timing':enabled('FR3_REDUCE_ROUTE_TIMING'),
                                 'object_limited_timing':enabled('FR3_OBJECT_TIMING'),
-                                'plan_during_left_park':park_overlap, **transit_pose(index+1)}]))
+                                'plan_during_left_park':park_overlap, **transit_pose(index+1), **solo}]))
         park_nodes.append(Node(package='fr3_object_pick_test',executable='prism_left_park',name=f'queue_park_{index}',output='screen',
-            parameters=params+[{'right_stage':'pick', **transit_pose(index+1), **early_park_files(index)}]))
+            parameters=params+[{'right_stage':'pick', **transit_pose(index+1), **early_park_files(index), **solo}]))
     def fail(reason):
         status['status'] = 'failed';status['failure'] = reason
         current = status.get('current_task')
@@ -358,7 +380,7 @@ def setup(context):
         result = [LogInfo(msg=f"QUEUE TASK START: {index+1}/{len(tasks)} {task['object_id']} ({task['object_profile']}) {task['source']} -> {task['target']}")]
         if staged_left:
             result += start_gate(index, clearance_object=fixture if clear_occupied_table else None)
-        return result+[left_nodes[index]]+with_park(index)
+        return result+[left_nodes[index]]
     def wait_for_request(context):
         if context.is_shutdown:
             return []
@@ -408,7 +430,7 @@ def setup(context):
         write_json(manifest,{'object_id':tasks[index]['object_id'],'service':gate_services[index]+('/approach' if approach else ''),
             'objects':list(expected.values()),'table_center':geometry['carry_table_center'],'table_size':geometry['carry_table_size'],
             'adaptive_gate':adaptive_gate and not clearance_object and index > 0,
-            'clearance_object':clearance_object,'pipeline_stop':staging.get(index),**extra})
+            'clearance_object':clearance_object,'pipeline_stop':staging.get(index),'independent':zone_lock,**extra})
         if suffix == 'permit' and index in waiting_gates:
             waiting_gates.remove(index)
             return []
@@ -506,7 +528,9 @@ def setup(context):
         if early_park:
             # The park actor is already running with its preplanned route.
             (folder/f'left_done_{index}').write_text('passed\n')
-            return [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}; early park released')]+start_after_park(index)
+            late = [] if index in park_started else [park_nodes[index]]
+            park_started.add(index)
+            return [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}; early park released')]+late+start_after_park(index)
         if park_overlap:
             actions = [LogInfo(msg=f'QUEUE LEFT COMPLETE: task {index+1}; park overlaps the next actors'),park_nodes[index]]
             return actions+start_after_park(index)
@@ -516,7 +540,7 @@ def setup(context):
             status['prefetched_task'] = tasks[index+1]['id']
             persist()
             return [LogInfo(msg=f'PAIRED PICKUP: left task {index+2}, right task {index+1}'),
-                    right_nodes[index],left_nodes[index+1]] + with_park(index+1) + (start_gate(index+1,approach=True) if early else [])
+                    right_nodes[index],left_nodes[index+1]] + (start_gate(index+1,approach=True) if early else [])
         return [LogInfo(msg=f'QUEUE PARK COMPLETE: task {index+1}; starting right actor'),right_nodes[index]]
     def after_park(index,event,context):
         if context.is_shutdown:
@@ -549,6 +573,9 @@ def setup(context):
                         ((left_nodes[index],'left'),(right_nodes[index],'right'),(park_nodes[index],'park_left'))]
         for node, callback in ((left_nodes[index],after_left),(right_nodes[index],after_right),(park_nodes[index],after_park)):
             handlers.append(RegisterEventHandler(OnProcessExit(target_action=node,on_exit=lambda e,c,i=index,cb=callback:cb(i,e,c))))
+        if early_park:
+            handlers.append(RegisterEventHandler(OnProcessIO(target_action=left_nodes[index],
+                on_stdout=lambda e,i=index:start_park_early(i,e),on_stderr=lambda e,i=index:start_park_early(i,e))))
         return handlers
     for index, task in enumerate(tasks):
         make_actors(index, task)

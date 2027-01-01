@@ -10,10 +10,13 @@ class QueueMotionClient {
 public:
   using Action=moveit_msgs::action::ExecuteTrajectory;
 
-  explicit QueueMotionClient(const rclcpp::Node::SharedPtr & node) : clock_(node->get_clock()) {
-    if(!node->has_parameter("queue_motion_action"))
-      node->declare_parameter("queue_motion_action",std::string{});
-    const auto name=node->get_parameter("queue_motion_action").as_string();
+  // `parameter` names the executor action; `mode` is "pair" (wait for the
+  // other arm) or "solo" (zone-lock mode: this arm's motion alone).
+  explicit QueueMotionClient(const rclcpp::Node::SharedPtr & node,const std::string & parameter="queue_motion_action",
+    const std::string & mode="pair") : clock_(node->get_clock()),mode_(mode) {
+    if(!node->has_parameter(parameter))
+      node->declare_parameter(parameter,std::string{});
+    const auto name=node->get_parameter(parameter).as_string();
     if(!name.empty()) client_=rclcpp_action::create_client<Action>(node,name);
   }
 
@@ -32,7 +35,7 @@ public:
     Action::Goal request;
     request.trajectory=trajectory;
     // A paired request waits until the other arm submits its paired part.
-    request.controller_names={"pair"};
+    request.controller_names={mode_};
     auto acceptance=client_->async_send_goal(request);
     require(acceptance.wait_for(5s)==std::future_status::ready,"Queue motion goal not acknowledged");
     auto goal=acceptance.get();
@@ -54,6 +57,7 @@ public:
   }
 private:
   rclcpp::Clock::SharedPtr clock_;
+  std::string mode_;
   rclcpp_action::Client<Action>::SharedPtr client_;
 };
 }

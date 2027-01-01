@@ -95,6 +95,27 @@ class GateTests(unittest.TestCase):
             if fault=='stale':bad[2]['b']=-1
             with self.assertRaises(ValueError):validate_gate(*bad)
 
+    def test_zone_lock_accepts_moving_right_arm_clear_of_table(self):
+        args=self.fixture()
+        args[0].update(pipeline_stop=[-.04,-.34,.8175],right_held='b',right_entry=[.14,.88,.54],independent=True)
+        args[1]['a']=([-.04,-.34,.8175],[0,0,0,1])
+        args[1]['b']=([.10,.50,.76],[0,0,.38,.92])        # in transit, turning, not at right_entry
+        args[3]=[(.4,[0]*7,[.2]*7),(.7,[.1]*7,[.2]*7),(1.,[.2]*7,[.2]*7)]  # right arm moving
+        carried=copy.deepcopy(args)
+        carried[4].insert(0,('b','right_fr3v2_hand_tcp'));carried[5]=set()
+        validate_gate(*carried)
+        placed=copy.deepcopy(args)                          # already on its shelf
+        placed[1]['b']=([.1425,.88,.5025],[0,0,0,1])
+        validate_gate(*placed)
+        for fault in ('on_table','wrong_hand','stale'):
+            bad=copy.deepcopy(carried)
+            if fault=='on_table':bad[1]['b']=([0,0,.70],[0,0,0,1])
+            if fault=='wrong_hand':bad[4][0]=('b','left_fr3v2_hand_tcp')
+            if fault=='stale':bad[2]['b']=-1
+            with self.assertRaises(ValueError):validate_gate(*bad)
+        strict=copy.deepcopy(carried);del strict[0]['independent']
+        with self.assertRaises(ValueError):validate_gate(*strict)
+
     def test_final_gate_above_pedestal_requires_released_right_object(self):
         args=self.fixture()
         args[0]['above_pedestal']=[0,0,.7175]

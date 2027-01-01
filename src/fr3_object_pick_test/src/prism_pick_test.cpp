@@ -108,6 +108,7 @@ public:
 class Test {
   rclcpp::Node::SharedPtr n_;
   prism_test::QueueMotionClient paired_{n_};
+  prism_test::QueueMotionClient solo_{n_,"queue_solo_action","solo"};
   const fc::ObjectBinding binding_=fc::objectBindingFromNode(n_);
   const std::string object_id_=binding_.id;
   fc::ArmNames names_{"left"};
@@ -612,7 +613,10 @@ class Test {
         "Prism trajectory start mismatch");
     moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);
     prism_test::jacobian::logReport(n_->get_logger(),*current,names_.group,names_.tcp,msg,pair);
-    auto result=std::async(std::launch::async,[this,msg,pair]{return pair ? paired_.run(motion_.group(),msg) : motion_.group().execute(msg);});
+    // Zone-lock mode (opt-in): unpaired motions also go to the executor,
+    // which drives both arm controllers independently.
+    auto result=std::async(std::launch::async,[this,msg,pair]{
+      return pair ? paired_.run(motion_.group(),msg) : solo_.enabled() ? solo_.run(motion_.group(),msg) : motion_.group().execute(msg);});
     try {
       const double planned=rclcpp::Duration(msg.joint_trajectory.points.back().time_from_start).seconds();
       // Budget in simulated progress: a slow simulation is not a failed motion.
@@ -625,7 +629,7 @@ class Test {
       require(result.get()==moveit::core::MoveItErrorCode::SUCCESS,"Prism execution failed");
       if(holding) monitor();
       else if(release_monitor_) releasedSample();
-    } catch(...) {if(pair) paired_.cancel();motion_.group().stop();if(result.valid()) result.wait();throw;}
+    } catch(...) {if(pair) paired_.cancel();else solo_.cancel();motion_.group().stop();if(result.valid()) result.wait();throw;}
   }
   void hold() {
     const auto start=n_->now();prism_test::SimDeadline clock_guard(n_->get_clock(),30.,30.);

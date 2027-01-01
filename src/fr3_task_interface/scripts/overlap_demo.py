@@ -143,6 +143,11 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False, mixe
                 records.append(('segment', segment))
                 if stamp and segment in starts:
                     durations.append(now - starts[segment])
+    # Zone-lock mode: the arms move independently; there are no paired
+    # segments, only the task hand-overs. Transfers are verified as before.
+    zone_lock = status.get('zone_lock') is True
+    if zone_lock:
+        phases = 0
     expected = []
     for index in range(count - 1):
         expected.append(('pair', index + 2, index + 1))
@@ -161,10 +166,13 @@ def check(run, report, expected_count=3, pipeline=False, early_table=False, mixe
             raise ValueError('İzin süreleri eksik.')
         if reliable:
             print('Bırakma izni bekleme süreleri (s)', [round(t, 1) for t in release_waits])
-    print(f"{count}/{count} aktarım, {count - 1} geçiş, {phases*(count-1)} ortak hareket doğrulandı.")
+    if zone_lock:
+        print(f"{count}/{count} aktarım, {count - 1} geçiş doğrulandı (bölge kilidi: kollar bağımsız).")
+    else:
+        print(f"{count}/{count} aktarım, {count - 1} geçiş, {phases*(count-1)} ortak hareket doğrulandı.")
     if not reliable or sum(durations) > status['elapsed_s']:
         print('Kayıt saatleri görev süresiyle tutarsız. Ortak hareket süresi hesaplanamadı.')
-    elif len(durations) == phases*(count-1):
+    elif phases and len(durations) == phases*(count-1):
         print(f"Eşleştirilmiş aşamaların toplam süresi {sum(durations):.1f} saniye")
     if reliable and len(waits) == count-1 and min(waits) >= 0:
         print("Sol kolun masa izni bekleme süreleri (s)", [round(t, 1) for t in waits])

@@ -1,11 +1,15 @@
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <deque>
 #include <future>
+#include <limits>
 #include <set>
 #include <thread>
 #include "queue_motion_client.hpp"
 #include "sim_deadline.hpp"
+#include <control_msgs/action/follow_joint_trajectory.hpp>
+#include <moveit/planning_scene/planning_scene.h>
 
 namespace fc=fr3_cooperative_control;
 using namespace std::chrono_literals;
@@ -14,6 +18,7 @@ using Action=prism_test::QueueMotionClient::Action;
 using Handle=rclcpp_action::ServerGoalHandle<Action>;
 using Trajectory=trajectory_msgs::msg::JointTrajectory;
 using Point=trajectory_msgs::msg::JointTrajectoryPoint;
+using Follow=control_msgs::action::FollowJointTrajectory;
 
 namespace {
 double seconds(const Point & point) {
@@ -118,12 +123,14 @@ class QueueMotionExecutor {
 public:
   explicit QueueMotionExecutor(const rclcpp::Node::SharedPtr & node)
   : node_(node),motion_(node,fc::ArmNames("left"),fc::MotionProfile{}) {
+    independent_=node_->has_parameter("independent") && node_->get_parameter("independent").as_bool();
     const auto name=node_->get_parameter("queue_motion_action").as_string();
     server_=rclcpp_action::create_server<Action>(node_,name,
       [this](const auto &,const auto & goal) {
         try {
           validateInput(goal->trajectory.joint_trajectory);
-          require(goal->controller_names==std::vector<std::string>{"pair"},"Invalid queue execution mode");
+          require(goal->controller_names==std::vector<std::string>{"pair"} ||
+                  (independent_ && goal->controller_names==std::vector<std::string>{"solo"}),"Invalid queue execution mode");
           return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
         } catch(const std::exception & error) {
           RCLCPP_ERROR(node_->get_logger(),"QUEUE MOTION REFUSED: %s",error.what());
@@ -133,6 +140,12 @@ public:
       [](const auto &){return rclcpp_action::CancelResponse::ACCEPT;},
       [this](const auto & goal) {
         std::lock_guard<std::mutex> guard(mutex_);
+        if(independent_) {
+          // Zone-lock mode: every goal (paired or not) runs on its own arm.
+          arm_queue_[leftArm(goal->get_goal()->trajectory.joint_trajectory) ? 0 : 1].push_back(goal);
+          arm_changed_.notify_all();
+          return;
+        }
         pending_.push_back(goal);
         changed_.notify_one();
       });
@@ -141,6 +154,7 @@ public:
   void run() {
     motion_.connect();
     require(motion_.group().startStateMonitor(20),"Queue joint monitor unavailable");
+    if(independent_) {runIndependent();return;}
     while(rclcpp::ok()) {
       auto goals=take();
       if(goals.empty()) continue;
@@ -272,6 +286,207 @@ private:
       if(execution.valid()) execution.wait();
       throw;
     }
+  }
+
+
+  // ---- Zone-lock mode (opt-in, parameter "independent") -------------------
+  // The arms move independently: each arm has its own worker and its goals
+  // go straight to that arm's trajectory controller, so both arms can move at
+  // once (MoveIt here executes one trajectory at a time). The shared table is
+  // guarded by the coordinator gates; this executor adds an arm-versus-arm
+  // check of every path before it starts and a live distance watch.
+  static constexpr double kStopDistance=.01;  // m, live arm-to-arm stop distance
+  bool independent_=false;
+  std::array<std::deque<std::shared_ptr<Handle>>,2> arm_queue_;
+  std::condition_variable arm_changed_;
+  std::array<rclcpp_action::Client<Follow>::SharedPtr,2> follow_;
+  std::mutex active_mutex_;
+  std::array<rclcpp_action::ClientGoalHandle<Follow>::SharedPtr,2> active_;
+  std::array<bool,2> busy_{false,false};
+  std::mutex scene_mutex_;
+  static const char * armName(size_t arm) {return arm==0 ? "left" : "right";}
+
+  void runIndependent() {
+    for(size_t arm=0;arm<2;++arm) {
+      follow_[arm]=rclcpp_action::create_client<Follow>(node_,arm==0 ? "/arm_1_controller/follow_joint_trajectory" :
+                                                                       "/arm_2_controller/follow_joint_trajectory");
+      require(follow_[arm]->wait_for_action_server(30s),std::string("Trajectory controller unavailable: ")+armName(arm));
+    }
+    RCLCPP_INFO(node_->get_logger(),"ZONE LOCK EXECUTOR: arms move independently; arm-versus-arm path check and %.0f mm live stop distance",
+      kStopDistance*1000);
+    std::thread left([this]{worker(0);}),right([this]{worker(1);});
+    left.join();right.join();
+  }
+
+  void worker(size_t arm) {
+    while(rclcpp::ok()) {
+      std::shared_ptr<Handle> goal;
+      {
+        std::unique_lock<std::mutex> guard(mutex_);
+        arm_changed_.wait_for(guard,50ms,[&]{return !arm_queue_[arm].empty();});
+        if(arm_queue_[arm].empty()) continue;
+        goal=arm_queue_[arm].front();arm_queue_[arm].pop_front();
+      }
+      auto result=std::make_shared<Action::Result>();
+      try {
+        executeSolo(arm,goal);
+        result->error_code.val=moveit_msgs::msg::MoveItErrorCodes::SUCCESS;
+        goal->succeed(result);
+      } catch(const std::exception & error) {
+        RCLCPP_ERROR(node_->get_logger(),"SOLO MOTION FAILED: arm=%s %s",armName(arm),error.what());
+        result->error_code.val=moveit_msgs::msg::MoveItErrorCodes::FAILURE;
+        if(goal->is_canceling()) goal->canceled(result);
+        else goal->abort(result);
+      }
+      {std::lock_guard<std::mutex> guard(active_mutex_);busy_[arm]=false;active_[arm].reset();}
+    }
+  }
+
+  bool otherBusy(size_t arm) {
+    std::lock_guard<std::mutex> guard(active_mutex_);
+    return busy_[1-arm];
+  }
+
+  // A scene of the current world plus an ACM that allows every pair except a
+  // left-side body (left arm links, anything attached to them) against a
+  // right-side body: only arm-versus-arm contacts count here. Each actor
+  // already checks its own motion against the racks, table and objects.
+  struct ArmScene {
+    std::shared_ptr<planning_scene::PlanningScene> scene;
+    collision_detection::AllowedCollisionMatrix acm;
+  };
+  ArmScene armScene() {
+    ArmScene out;
+    out.scene=std::make_shared<planning_scene::PlanningScene>(motion_.group().getRobotModel());
+    {
+      std::lock_guard<std::mutex> guard(scene_mutex_);
+      require(out.scene->setPlanningSceneMsg(motion_.sceneSnapshot()),"Cannot import zone-lock planning scene");
+    }
+    std::array<std::vector<std::string>,2> side;
+    for(const auto & name:out.scene->getRobotModel()->getLinkModelNamesWithCollisionGeometry()) {
+      out.acm.setDefaultEntry(name,true);
+      if(name.rfind("left_fr3v2_",0)==0) side[0].push_back(name);
+      else if(name.rfind("right_fr3v2_",0)==0) side[1].push_back(name);
+    }
+    std::vector<const moveit::core::AttachedBody *> attached;
+    out.scene->getCurrentState().getAttachedBodies(attached);
+    for(const auto * body:attached) {
+      out.acm.setDefaultEntry(body->getName(),true);
+      const auto & link=body->getAttachedLinkName();
+      if(link.rfind("left_fr3v2_",0)==0) side[0].push_back(body->getName());
+      else if(link.rfind("right_fr3v2_",0)==0) side[1].push_back(body->getName());
+    }
+    for(const auto & a:side[0]) for(const auto & b:side[1]) out.acm.setEntry(a,b,false);
+    return out;
+  }
+  static double armDistance(const ArmScene & arms,const moveit::core::RobotState & state) {
+    collision_detection::DistanceRequest request;collision_detection::DistanceResult result;
+    request.acm=&arms.acm;request.enable_signed_distance=true;
+    arms.scene->getCollisionEnv()->distanceSelf(request,result,state);
+    return result.minimum_distance.distance;
+  }
+  static bool armsCollide(const ArmScene & arms,const moveit::core::RobotState & state) {
+    collision_detection::CollisionRequest request;collision_detection::CollisionResult result;
+    arms.scene->checkSelfCollision(request,result,state,arms.acm);
+    return result.collision;
+  }
+  // Every waypoint and interpolated states (<= 0.01 rad apart) against the
+  // other arm where it is now.
+  bool pathClear(const ArmScene & arms,const Trajectory & trajectory) {
+    auto state=arms.scene->getCurrentState();
+    const auto & points=trajectory.points;
+    for(size_t i=0;i<points.size();++i) {
+      const auto & b=points[i].positions;
+      const auto & a=i ? points[i-1].positions : b;
+      double delta=0;for(size_t j=0;j<b.size();++j) delta=std::max(delta,std::abs(b[j]-a[j]));
+      const int steps=std::max(1,static_cast<int>(std::ceil(delta/.01)));
+      for(int k=1;k<=steps;++k) {
+        std::vector<double> q(b.size());
+        for(size_t j=0;j<b.size();++j) q[j]=a[j]+(b[j]-a[j])*double(k)/steps;
+        state.setVariablePositions(trajectory.joint_names,q);state.update();
+        if(armsCollide(arms,state)) return false;
+      }
+    }
+    return true;
+  }
+  void emergencyStop() {
+    std::lock_guard<std::mutex> guard(active_mutex_);
+    for(size_t arm=0;arm<2;++arm) if(active_[arm]) follow_[arm]->async_cancel_goal(active_[arm]);
+  }
+
+  void executeSolo(size_t arm,const std::shared_ptr<Handle> & goal) {
+    const auto & trajectory=goal->get_goal()->trajectory.joint_trajectory;
+    auto & group=motion_.group();
+    const auto start=group.getCurrentState(2);
+    require(bool(start),"Fresh solo execution state unavailable");
+    const auto * joints=start->getJointModelGroup(arm==0 ? "arm_1" : "arm_2");
+    require(joints && trajectory.joint_names==joints->getVariableNames(),"Solo goal joints do not match one arm");
+    for(size_t i=0;i<trajectory.joint_names.size();++i)
+      require(std::abs(start->getVariablePosition(trajectory.joint_names[i])-trajectory.points.front().positions[i])<.007,
+        "Solo goal start is stale");
+    bool hold=true;
+    for(const auto & point:trajectory.points)
+      for(size_t i=0;i<point.positions.size();++i)
+        hold=hold && std::abs(point.positions[i]-trajectory.points.front().positions[i])<1e-9;
+    if(hold) {
+      RCLCPP_INFO(node_->get_logger(),"SOLO HOLD: arm=%s stands; nothing sent",armName(arm));
+      return;
+    }
+    const double duration=seconds(trajectory.points.back());
+    // Admission: if the path meets the other arm where it is now, wait for
+    // that arm to finish its current motion and check again.
+    auto arms=armScene();
+    if(!pathClear(arms,trajectory)) {
+      require(otherBusy(arm),"Solo path collides with the stationary other arm");
+      RCLCPP_WARN(node_->get_logger(),"SOLO WAIT: arm=%s path meets the moving %s arm; waiting for it",armName(arm),armName(1-arm));
+      prism_test::SimDeadline wait(node_->get_clock(),120.);
+      while(otherBusy(arm)) {
+        require(rclcpp::ok() && !goal->is_canceling(),"Solo wait interrupted");
+        wait.check("Other arm did not finish");
+        std::this_thread::sleep_for(50ms);
+      }
+      arms=armScene();
+      require(pathClear(arms,trajectory),"Solo path collides with the other arm");
+    }
+    Follow::Goal request;request.trajectory=trajectory;
+    request.trajectory.header.stamp=builtin_interfaces::msg::Time();  // start now
+    auto sent=follow_[arm]->async_send_goal(request);
+    require(sent.wait_for(5s)==std::future_status::ready,"Trajectory controller did not acknowledge");
+    auto handle=sent.get();
+    require(bool(handle),"Trajectory controller rejected the solo trajectory");
+    // Busy only while the controller runs a motion (never while waiting).
+    {std::lock_guard<std::mutex> guard(active_mutex_);active_[arm]=handle;busy_[arm]=true;}
+    auto outcome=follow_[arm]->async_get_result(handle);
+    RCLCPP_INFO(node_->get_logger(),"SOLO START: arm=%s duration=%.3f sim s",armName(arm),duration);
+    prism_test::SimDeadline deadline(node_->get_clock(),5.*duration+30.);
+    auto state=arms.scene->getCurrentState();
+    double closest=std::numeric_limits<double>::infinity();
+    try {
+      while(outcome.wait_for(50ms)!=std::future_status::ready) {
+        require(rclcpp::ok(),"Solo execution interrupted");deadline.check("Solo execution deadline expired");
+        require(!goal->is_canceling(),"Queue actor canceled motion");
+        const auto observed=group.getCurrentState(1);
+        require(bool(observed),"Solo execution lost joint feedback");
+        for(const char * name:{"arm_1","arm_2"}) {
+          std::vector<double> q;observed->copyJointGroupPositions(name,q);state.setJointGroupPositions(name,q);
+        }
+        state.update();
+        const double distance=armDistance(arms,state);
+        closest=std::min(closest,distance);
+        if(distance<kStopDistance) {
+          emergencyStop();
+          throw std::runtime_error("Arms closer than "+std::to_string(kStopDistance)+" m ("+std::to_string(distance)+" m); both stopped");
+        }
+      }
+    } catch(...) {
+      follow_[arm]->async_cancel_goal(handle);
+      throw;
+    }
+    const auto wrapped=outcome.get();
+    require(wrapped.code==rclcpp_action::ResultCode::SUCCEEDED && wrapped.result &&
+            wrapped.result->error_code==Follow::Result::SUCCESSFUL,
+            "Trajectory controller failed the solo trajectory");
+    RCLCPP_INFO(node_->get_logger(),"SOLO PASSED: arm=%s duration=%.3f sim s closest_arm_distance=%.3f m",armName(arm),duration,closest);
   }
 
   unsigned segment_=0;

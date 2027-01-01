@@ -92,6 +92,7 @@ class RightPick {
   using Scene=std::shared_ptr<planning_scene::PlanningScene>;
   rclcpp::Node::SharedPtr n_;
   prism_test::QueueMotionClient paired_{n_};
+  prism_test::QueueMotionClient solo_{n_,"queue_solo_action","solo"};
   bool pipeline_=false;
   bool early_table_=false;
   const fc::ObjectBinding binding_=fc::objectBindingFromNode(n_);
@@ -232,7 +233,9 @@ class RightPick {
     safe();const auto p=box_.fresh(),tcp=right_.group().getCurrentPose().pose;
     drift_=std::max(drift_,(fc::rotation(tcp).inverse()*(fc::point(p)-fc::point(tcp))-relative_).norm());
     angle_=std::max(angle_,relative_q_.angularDistance(fc::rotation(tcp).inverse()*fc::rotation(p)));
-    require(drift_<.005 && angle_<.0873 && contacts_.fingersFresh(1s),"Right prism slipped, rotated or lost finger contact");
+    const bool fingers=contacts_.fingersFresh(1s);
+    require(drift_<.005 && angle_<.0873 && fingers,"Right prism slipped, rotated or lost finger contact: drift="+
+      std::to_string(drift_*1000)+" mm angle="+std::to_string(angle_*57.2958)+" deg fingers_fresh="+(fingers?"1":"0"));
     if(transfer_) {
       Eigen::Isometry3d tf=Eigen::Isometry3d::Identity();tf.translation()=fc::point(p);tf.linear()=fc::rotation(p).toRotationMatrix();carryGeometry(tf,true);
     } else require(bottom(p)>=surface_-.0003 && fc::rotation(p).toRotationMatrix()(2,2)>std::cos(.05236),"Right-held prism penetration/tilt");
@@ -519,7 +522,10 @@ class RightPick {
       require(std::abs(current->getVariablePosition(msg.joint_trajectory.joint_names[i])-msg.joint_trajectory.points.front().positions[i])<.01,
         "Right prism execution start mismatch");
     prism_test::jacobian::logReport(n_->get_logger(),*current,motion.names().group,motion.names().tcp,msg,pair);
-    auto result=std::async(std::launch::async,[&]{return pair ? paired_.run(motion.group(),msg) : motion.group().execute(msg);});
+    // Zone-lock mode (opt-in): unpaired motions also go to the executor,
+    // which drives both arm controllers independently.
+    auto result=std::async(std::launch::async,[&]{
+      return pair ? paired_.run(motion.group(),msg) : solo_.enabled() ? solo_.run(motion.group(),msg) : motion.group().execute(msg);});
     try {
       const double planned=rclcpp::Duration(msg.joint_trajectory.points.back().time_from_start).seconds();
       // Budget in simulated progress: a slow simulation is not a failed motion.
@@ -534,7 +540,7 @@ class RightPick {
       }
       require(result.get()==moveit::core::MoveItErrorCode::SUCCESS,"Right prism execution failed");
       if(holding) held();else if(released_) releasedSample();else resting();
-    }catch(...) {if(pair) paired_.cancel();motion.group().stop();if(result.valid()) result.wait();throw;}
+    }catch(...) {if(pair) paired_.cancel();else solo_.cancel();motion.group().stop();if(result.valid()) result.wait();throw;}
   }
   void execute(fc::ArmMotion & motion,robot_trajectory::RobotTrajectory & t,bool holding,bool pair=false) {
     moveit_msgs::msg::RobotTrajectory msg;t.getRobotTrajectoryMsg(msg);execute(motion,msg,holding,pair);
