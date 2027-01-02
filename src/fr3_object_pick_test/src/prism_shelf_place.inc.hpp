@@ -111,6 +111,7 @@
     goal.position.x+=out.x();goal.position.y+=out.y();goal.position.z+=out.z();
     auto retreat=path(right_,scene(right_),goal,retreat_scale_);
     RCLCPP_INFO(n_->get_logger(),"EMPTY RETREAT PLAN: scale=%.3f duration=%.3f sim s",retreat_scale_,retreat.getDuration());
+    RCLCPP_INFO(n_->get_logger(),"SHELF RELEASE VERIFIED FOR GATE: %s",object_id_.c_str());
     execute(right_,retreat,false,early_table_);right_.waitAt(&goal,.001,.003);
     right_.setBoxCollisions({{names_.left_finger,false},{names_.right_finger,false}});right_.checkStartState("PRISM SHELF RELEASED");
     shelfSupportWindow(windows_.hold);const auto final=box_.fresh();

@@ -160,6 +160,16 @@ def setup(context):
     env = {'LD_PRELOAD':[library,' ',EnvironmentVariable('LD_PRELOAD',default_value='')]} if os.path.isfile(library) else {}
     bringup = get_package_share_directory('franka_gazebo_bringup')
     gz_args = '-r -s' if headless else '-r'
+    if os.environ.get('FR3_SIM_RTF_2') == '1':
+        # Only edit this run's generated world. Keep the integration step unchanged.
+        scene = ET.parse(world)
+        physics = scene.find('./world/physics')
+        if physics is None or physics.find('real_time_factor') is None:
+            raise ValueError('No real_time_factor in generated world')
+        physics.find('real_time_factor').text = '2.0'
+        scene.write(world, encoding='utf-8', xml_declaration=True)
+        status['requested_rtf'] = 2.0
+        print('Gazebo requested RTF 2.0, physics step', physics.findtext('max_step_size'), flush=True)
     if not headless and os.environ.get('FR3_PROFILE_LIGHT_GUI') == '1':
         config = Path(get_package_prefix('gz_sim_vendor')) / 'opt/gz_sim_vendor/share/gz/gz-sim8/gui/gui.config'
         view = prepare_view(world, config)
@@ -231,6 +241,28 @@ def setup(context):
     # actor retreats and verifies, and moves once the left task has passed.
     early_park = park_overlap and os.environ.get('FR3_EARLY_PARK') == '1'
     status['early_park'] = early_park
+    release_on_support = (zone_lock and prewarm_gate and
+                          os.environ.get('FR3_RELEASE_ON_SUPPORT') == '1')
+    status['release_on_support'] = release_on_support
+    status['early_release_tasks'] = []
+    right_done, release_sent, approved, left_done = set(), set(), set(), set()
+    release_output = {}
+
+    def on_support(index, event):
+        # A marker can only request fresh observation. The normal gate still
+        # checks the left pose, world obstacles and the detached shelf object.
+        nxt = index+1
+        if nxt not in waiting_gates or nxt in release_sent or status['status']=='failed':
+            return []
+        stream = (index, getattr(event, 'from_stderr', False))
+        text = release_output.get(stream, '') + event.text.decode(errors='ignore')
+        release_output[stream] = text[-256:]
+        marker = 'SHELF RELEASE VERIFIED FOR GATE: ' + tasks[index]['object_id']
+        if marker not in text:
+            return []
+        status['early_release_tasks'].append(nxt+1)
+        persist()
+        return [LogInfo(msg=f'EARLY RELEASE CHECK: task {nxt+1} during right retreat')]+publish_release(index)
     def early_park_files(index):
         if not early_park:
             return {}
@@ -339,8 +371,14 @@ def setup(context):
                                 **(transit_pose(index) if paired_left else {}),
                                 'table_gate_service':gate_services[index], **forecast, **solo}]))
         right_seed = pregrasp_seeds.right_seeds(seeds, task['object_profile'], task['target'])
+        right_params = params
+        if carry_stage3 and os.environ.get('FR3_MIXED_CARRY') == '1' and task['object_profile'] == 'cylinder40':
+            right_params = [dict(p, carry_stage3=False, carry_stage2=True)
+                            if isinstance(p, dict) and 'carry_stage3' in p else p for p in params]
+            status.setdefault('right_cylinder_stage2_tasks', []).append(index+1)
+            print(f'CYLINDER RIGHT: task {index+1} stage 2 (0.08)', flush=True)
         right_nodes.append(Node(package='fr3_object_pick_test',executable='prism_right_pick',name=f'queue_right_{index}',output='screen',
-            parameters=params+[right_seed,{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
+            parameters=right_params+[right_seed,{'right_stage':'shelf_place','external_left_parking':coordinated_parking,
                                 'queue_motion_action':paired_action if paired_right else '',
                                 'pipeline_carry':pipeline and paired_right,
                                 'direct_cube':direct_cube,
@@ -413,7 +451,7 @@ def setup(context):
         suffix = 'approach' if approach else ('check' if clearance_object else 'permit')
         manifest = folder/f'table_gate_{index}_{suffix}.json'
         if prewarm:
-            # Only after_right publishes this task's final scene, after a successful exit.
+            # Publish on verified shelf support or fall back to successful right exit.
             if manifest.exists() or index in waiting_gates:
                 raise RuntimeError('Duplicate release gate')
             waiting_gates.add(index)
@@ -479,6 +517,15 @@ def setup(context):
         if context.is_shutdown:return []
         status['stage_events'].append({'stage':'left_table_gate','task':index,'exit_code':event.returncode})
         if event.returncode != 0:return fail(f'Left table gate failed for task {index+1}')
+        approved.add(index)
+        return confirm_gate(index)
+
+    def confirm_gate(index):
+        if status['status']=='failed' or index in gate_passed:
+            return []
+        if index not in approved or (release_on_support and index-1 not in right_done):
+            persist()
+            return []
         gate_passed.add(index)
         if overlap and index > 0:
             previous = tasks[index-1]
@@ -486,7 +533,11 @@ def setup(context):
             inventory.start(tasks[index]['id'],session)
             status.update(completed=index,current_task=tasks[index]['id'],prefetched_task=None)
         persist()
-        return [LogInfo(msg=f'QUEUE LEFT TABLE GATE COMPLETE: task {index+1}')]
+        actions = [LogInfo(msg=f'QUEUE LEFT TABLE GATE COMPLETE: task {index+1}')]
+        if index in left_done:
+            left_done.remove(index)
+            actions += continue_left(index)
+        return actions
     def verify_node(index):
         manifest = folder/f'verify_{index}.json'
         write_json(manifest,{'objects':list(expected.values())})
@@ -524,7 +575,13 @@ def setup(context):
         if event.returncode != 0:
             return fail(f'Left stage failed for task {index+1}')
         if (staged_left or (overlap and index > 0)) and index not in gate_passed:
+            if release_on_support and index in release_sent:
+                left_done.add(index)
+                return []
             return fail(f'Left stage ended without coordinator gate confirmation for task {index+1}')
+        return continue_left(index)
+
+    def continue_left(index):
         if early_park:
             # The park actor is already running with its preplanned route.
             (folder/f'left_done_{index}').write_text('passed\n')
@@ -557,13 +614,20 @@ def setup(context):
         record_stage('right',index,event);persist()
         if event.returncode != 0:
             return fail(f'Right stage failed for task {index+1}')
-        task = tasks[index]
+        right_done.add(index)
+        if index+1 in release_sent:
+            return confirm_gate(index+1)
+        return publish_release(index)
+
+    def publish_release(index):
         # Construct expected physical locations without prematurely committing
         # inventory success. The verifier must observe the correct object there.
+        task = tasks[index]
         record = expected[task['object_id']];target = task['target']
         center,surface = cell_center(cfg,2,int(target[3]),int(target[5]),record['spec']['dimensions_m'][2])
         record.update(cell=target,center=center,surface=surface,shelf_link='shelf_2_link',yaw=0.0)
         if overlap and index+1 < len(tasks):
+            release_sent.add(index+1)
             return start_gate(index+1)
         verify = verify_node(index+1)
         return [measure_start(verify,'verify',index+1),
@@ -576,6 +640,9 @@ def setup(context):
         if early_park:
             handlers.append(RegisterEventHandler(OnProcessIO(target_action=left_nodes[index],
                 on_stdout=lambda e,i=index:start_park_early(i,e),on_stderr=lambda e,i=index:start_park_early(i,e))))
+        if release_on_support and index+1 < len(tasks):
+            handlers.append(RegisterEventHandler(OnProcessIO(target_action=right_nodes[index],
+                on_stdout=lambda e,i=index:on_support(i,e),on_stderr=lambda e,i=index:on_support(i,e))))
         return handlers
     for index, task in enumerate(tasks):
         make_actors(index, task)

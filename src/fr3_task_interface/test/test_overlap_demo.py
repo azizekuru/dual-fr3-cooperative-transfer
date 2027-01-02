@@ -9,6 +9,10 @@ demo = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts' / 'ove
 
 
 class OverlapDemoTest(unittest.TestCase):
+    def test_mixed_carry_keeps_default_profile_unchanged(self):
+        self.assertIn('--carry-stage3', demo['combined_options']({'FR3_MIXED_CARRY': '1'})[1])
+        self.assertIn('--carry-scale-10', demo['combined_options']({})[1])
+
     def test_combined_profile_is_scoped_to_child(self):
         original = {'PATH': '/bin', 'FR3_PROFILE_ENTRY': '0'}
         child, options = demo['combined_options'](original)

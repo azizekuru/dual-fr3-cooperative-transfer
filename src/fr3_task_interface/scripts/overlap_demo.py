@@ -30,7 +30,8 @@ def combined_options(environment):
         child['FR3_PROFILE_' + key] = '1'
     child.update(FR3_PROFILE_LIGHT_GUI='0', FR3_PROFILE_PREVIEW_ENTRY='0',
                  FR3_PROFILE_ALIGN='3')
-    return child, ['--speed-stage1', '--carry-scale-10', '--reduce-shelf-timing-points',
+    carry = '--carry-stage3' if child.get('FR3_MIXED_CARRY') == '1' else '--carry-scale-10'
+    return child, ['--speed-stage1', carry, '--reduce-shelf-timing-points',
                    '--verify', 'fast', '--direct-prism', '--direct-cylinder',
                    '--direct-cube', '--paired-direct']
 
@@ -267,7 +268,8 @@ def main():
     count = 2 if args.lower_pair else (8 if args.all_eight else 3)
     check(run, report, expected_count=count, pipeline=args.pipeline,
           early_table=args.early_table, mixed=args.mixed, initial=data)
-
+    if os.environ.get('FR3_RELEASE_ON_SUPPORT') == '1':
+        print('Erken bırakma kontrolü başlatılan görevler', json.loads(report.read_text()).get('early_release_tasks', []))
 
 if __name__ == '__main__':
     main()

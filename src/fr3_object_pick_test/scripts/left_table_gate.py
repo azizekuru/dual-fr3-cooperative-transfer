@@ -61,12 +61,12 @@ def main():
             while not path.is_file():
                 reason=exit_budget.expired()
                 if not rclpy.ok() or reason:
-                    raise RuntimeError('No successful right exit for release gate'+(f' ({reason})' if reason else ''))
+                    raise RuntimeError('No release manifest received'+(f' ({reason})' if reason else ''))
                 rclpy.spin_once(node,timeout_sec=.05)
         manifest=json.loads(path.read_text())
         if args.await_service:
             check_release_manifest(manifest,args.await_service)
-            node.get_logger().info('PREWARMED RELEASE GATE: right exit confirmed, starting fresh observations')
+            node.get_logger().info('PREWARMED RELEASE GATE: release check requested, starting fresh observations')
         check_both=any(manifest.get(k) for k in ('clearance_object','right_held','above_pedestal'))
         if not manifest['service'].startswith('/prism_queue/session_'):
             raise ValueError('Session-scoped gate service required')
